@@ -403,6 +403,245 @@ pub fn repack(image: &[u8], replacement: &dyn Fn(&str, &str) -> Option<Vec<u8>>)
     Ok((out, changed))
 }
 
+/// Point every directory record of an ISO 9660 image that names the
+/// file at sector `old_lba` at `new_lba` with `new_len` bytes instead
+/// (both byte orders of each field; every volume descriptor's tree).
+/// Returns how many records were changed.
+fn iso_move_file(image: &mut [u8], old_lba: u32, new_lba: u32, new_len: u32) -> usize {
+    let mut roots = Vec::new();
+    let mut sector = 16;
+    while let Some(d) = image.get(sector * 2048..sector * 2048 + 2048) {
+        if &d[1..6] != b"CD001" || d[0] == 255 {
+            break;
+        }
+        if d[0] == 1 || d[0] == 2 {
+            roots.push((u32::from_le_bytes([d[158], d[159], d[160], d[161]]), u32::from_le_bytes([d[166], d[167], d[168], d[169]])));
+        }
+        sector += 1;
+    }
+    let mut changed = 0;
+    let mut seen = Vec::new();
+    while let Some((lba, len)) = roots.pop() {
+        if seen.contains(&lba) {
+            continue;
+        }
+        seen.push(lba);
+        let start = lba as usize * 2048;
+        let end = (start + len as usize).min(image.len());
+        let mut p = start;
+        while p < end {
+            let rec_len = image[p] as usize;
+            if rec_len == 0 {
+                p = (p / 2048 + 1) * 2048;
+                continue;
+            }
+            if p + rec_len > end || rec_len < 34 {
+                break;
+            }
+            let extent = u32::from_le_bytes([image[p + 2], image[p + 3], image[p + 4], image[p + 5]]);
+            let size = u32::from_le_bytes([image[p + 10], image[p + 11], image[p + 12], image[p + 13]]);
+            let special = image[p + 32] == 1 && image[p + 33] <= 1;
+            if image[p + 25] & 2 != 0 {
+                if !special {
+                    roots.push((extent, size));
+                }
+            } else if extent == old_lba {
+                image[p + 2..p + 6].copy_from_slice(&new_lba.to_le_bytes());
+                image[p + 6..p + 10].copy_from_slice(&new_lba.to_be_bytes());
+                image[p + 10..p + 14].copy_from_slice(&new_len.to_le_bytes());
+                image[p + 14..p + 18].copy_from_slice(&new_len.to_be_bytes());
+                changed += 1;
+            }
+            p += rec_len;
+        }
+    }
+    changed
+}
+
+/// A copy of an update disc image with one module of a variant replaced
+/// by an image of another length (`new`, header and all; its checksum
+/// is put right).  Nothing of the container is moved: the new module is
+/// put behind the variant's data, the module's record is pointed at it
+/// and the variant's count of sectors raised, which only the last
+/// variant of a container has room for.  The container then no longer
+/// fits where it lies on the disc, so it goes to the end of the image
+/// and its directory record and the volume's size follow; the old copy
+/// stays where it was, named by nothing.  The loader is refused, as by
+/// [`repack`].
+pub fn replace_module_any_length(image: &[u8], variant: &str, name: &str, new: &[u8]) -> Result<Vec<u8>, FwError> {
+    if name == "LDM" {
+        return bad("the loader is on the disc a second time outside the container; not replaced");
+    }
+    let entry = Iso::new(image)?.find("LOADING.KWI").filter(|e| !e.is_dir).ok_or_else(|| FwError::Format("disc image has no LOADING.KWI".into()))?;
+    let base = entry.lba as usize * 2048;
+    let kwi = image.get(base..base + entry.len as usize).ok_or_else(|| FwError::Format("LOADING.KWI lies outside the image".into()))?;
+    let n = kwi[0x11] as usize;
+    let (mut block, mut record) = (None, None);
+    for i in 0..n {
+        let b = 0x14 + n * 0x40 + i * 0x100;
+        if cstr(&kwi[b + 4..b + 12]) != variant {
+            continue;
+        }
+        block = Some(b);
+        let count = (u16::from_be_bytes([kwi[b + 0x44], kwi[b + 0x45]]) as usize).min(11);
+        record = (0..count).map(|j| b + 0x48 + j * 16).find(|&r| cstr(&kwi[r..r + 8]) == name);
+    }
+    let (Some(b), Some(r)) = (block, record) else { return bad(format!("no module {} of variant {} on this disc", name, variant)) };
+    let start = kwi[b + 0xf8..b + 0xfd].iter().fold(0usize, |a, &x| (a << 8) | x as usize) * 0x800;
+    let sectors = kwi[b + 0xfd..b + 0x100].iter().fold(0usize, |a, &x| (a << 8) | x as usize);
+    if start + sectors * 0x800 != kwi.len() {
+        return bad(format!("variant {} is not the last of the container: no room behind its data", variant));
+    }
+    let mut module = new.to_vec();
+    module.resize(new.len().div_ceil(0x800) * 0x800, 0);
+    fix_checksum(&mut module)?;
+    let mut kwi = kwi.to_vec();
+    let at = kwi.len();
+    kwi[r + 8..r + 12].copy_from_slice(&(((at - start) / 2) as u32).to_be_bytes());
+    kwi[r + 12..r + 16].copy_from_slice(&(module.len() as u32).to_be_bytes());
+    let sectors = sectors + module.len() / 0x800;
+    kwi[b + 0xfd..b + 0x100].copy_from_slice(&(sectors as u32).to_be_bytes()[1..]);
+    kwi.extend_from_slice(&module);
+
+    let mut out = image.to_vec();
+    out.resize(image.len().div_ceil(2048) * 2048, 0);
+    let lba = (out.len() / 2048) as u32;
+    out.extend_from_slice(&kwi);
+    if iso_move_file(&mut out, entry.lba, lba, kwi.len() as u32) == 0 {
+        return bad("LOADING.KWI's directory record was not found");
+    }
+    let total = (out.len() / 2048) as u32;
+    out[0x8000 + 80..0x8000 + 84].copy_from_slice(&total.to_le_bytes());
+    out[0x8000 + 84..0x8000 + 88].copy_from_slice(&total.to_be_bytes());
+    Ok(out)
+}
+
+/// The mark a program for [`staged_module`] starts with.
+pub const STAGED_MARK: &[u8; 4] = b"RNST";
+
+/// A module of the 193's software with a program of our own behind its
+/// own code, called at the three stages of the start alongside it
+/// (docs/firmware-format.md, "A program behind a module").
+///
+/// The modules this works for (`APFM`) have entry points that each walk
+/// a list of functions, ended by a zero, whose address they load into
+/// r14 with their fifth instruction.  The module is cut at the size in
+/// its header and padded to a multiple of 4 KiB, the program follows,
+/// and behind it three new lists: the stock functions of a stage and
+/// then the program's.  The three addresses in the code are pointed at
+/// them; nothing else of the stock module changes.
+///
+/// The program: `"RNST"`, the address it was linked for (it must be the
+/// one it gets here: `staged_place` says which), the functions for the
+/// three stages (zero: none), a count of patches and for each three
+/// words (see [`staged_patches`]), then its code.  Returns the module,
+/// its size in the header and its checksum set.
+pub fn staged_module(stock: &[u8], program: &[u8]) -> Result<Vec<u8>, FwError> {
+    let (load, at) = staged_place(stock)?;
+    if program.len() < 0x18 || &program[..4] != STAGED_MARK {
+        return bad("the program does not start with the mark RNST");
+    }
+    staged_patches(program)?;
+    if be32(program, 4) != load + at as u32 {
+        return bad(format!("the program is linked for {:08x}; behind this module it lies at {:08x}", be32(program, 4), load + at as u32));
+    }
+    let used = be32(stock, 0x74) as usize;
+    let mut out = stock[..used].to_vec();
+    out.resize(at, 0);
+    out.extend_from_slice(program);
+    out.resize(out.len().div_ceil(4) * 4, 0);
+    let end = load + (out.len() + 3 * 4 * 16) as u32;
+    for stage in 0..3 {
+        let ours = be32(program, 8 + 4 * stage);
+        if ours != 0 && !(load + at as u32 + 0x14..end).contains(&ours) {
+            return bad(format!("the program's function for stage {} ({:08x}) is not inside it", stage + 1, ours));
+        }
+        // mov.l @(disp, PC), r14 as the entry's fifth instruction.
+        let entry = (be32(stock, 0x80 + 4 * stage).wrapping_sub(load)) as usize;
+        if entry + 10 > used || stock[entry + 8] != 0xde {
+            return bad(format!("entry point {} of the module is not a walk through a list of functions", stage + 1));
+        }
+        let literal = ((entry + 8 + 4) & !3) + stock[entry + 9] as usize * 4;
+        let mut list = be32(stock, literal).wrapping_sub(load) as usize;
+        let mut functions = Vec::new();
+        while list + 4 <= used && be32(stock, list) != 0 {
+            functions.push(be32(stock, list));
+            list += 4;
+        }
+        if list + 4 > used || functions.len() > 14 {
+            return bad(format!("the list of functions of entry point {} was not understood", stage + 1));
+        }
+        if ours != 0 {
+            functions.push(ours);
+        }
+        let here = load + out.len() as u32;
+        out[literal..literal + 4].copy_from_slice(&here.to_be_bytes());
+        for f in functions {
+            out.extend_from_slice(&f.to_be_bytes());
+        }
+        out.extend_from_slice(&[0; 4]);
+    }
+    let size = out.len() as u32;
+    out[0x74..0x78].copy_from_slice(&size.to_be_bytes());
+    fix_checksum(&mut out)?;
+    Ok(out)
+}
+
+/// Where a program for [`staged_module`] lies behind a stock module:
+/// the module's load address (as its header has it) and the program's
+/// offset from it.
+pub fn staged_place(stock: &[u8]) -> Result<(u32, usize), FwError> {
+    if stock.len() < 0x90 || (be32(stock, 0x74) as usize) > stock.len() {
+        return bad("not a module");
+    }
+    Ok((be32(stock, 0x70), (be32(stock, 0x74) as usize).div_ceil(0x1000) * 0x1000))
+}
+
+/// The patches a program for [`staged_module`] asks for: single long
+/// words of the stock modules (addresses of routines in their literal
+/// pools, as a rule) to be replaced, each as address, the word expected
+/// there and the word to put.  A word that is not as expected stops the
+/// packing: the program was made for another build of the software.
+pub fn staged_patches(program: &[u8]) -> Result<Vec<(u32, u32, u32)>, FwError> {
+    let n = be32(program, 0x14) as usize;
+    if n > 64 || program.len() < 0x18 + 12 * n {
+        return bad("the program's list of patches was not understood");
+    }
+    Ok((0..n).map(|i| (be32(program, 0x18 + 12 * i), be32(program, 0x1c + 12 * i), be32(program, 0x20 + 12 * i))).collect())
+}
+
+/// A copy of a 193's update disc with a program behind the module
+/// `APFM` of one variant ([`staged_module`], [`replace_module_any_length`])
+/// and the words it asks for changed in the variant's other modules
+/// ([`staged_patches`], [`repack`]).
+pub fn staged_disc(image: &[u8], variant: &str, program: &[u8]) -> Result<Vec<u8>, FwError> {
+    let variants = load_variants(image)?;
+    let v = variants.iter().find(|v| v.name == variant).ok_or_else(|| FwError::Format(format!("no variant {} on this disc", variant)))?;
+    let stock = v.module("APFM").ok_or_else(|| FwError::Format(format!("no module APFM for variant {} on this disc", variant)))?;
+    let module = staged_module(&stock.data, program)?;
+    let mut patched: Vec<(String, Vec<u8>)> = Vec::new();
+    for (address, expected, new) in staged_patches(program)? {
+        let phys = address & 0x1fff_ffff;
+        let m = v.modules.iter().find(|m| m.kind != "LDR" && m.name != "APFM" && phys >= m.phys_addr() + 0x80 && phys + 4 <= m.phys_addr() + m.size)
+            .ok_or_else(|| FwError::Format(format!("patch at {:08x}: in no module of {}", address, variant)))?;
+        if !patched.iter().any(|(name, _)| *name == m.name) {
+            patched.push((m.name.clone(), m.data.clone()));
+        }
+        let data = &mut patched.iter_mut().find(|(name, _)| *name == m.name).unwrap().1;
+        let at = (phys - m.phys_addr()) as usize;
+        if be32(data, at) != expected {
+            return bad(format!("patch at {:08x} ({}): {:08x} there, {:08x} expected: the program is for another build", address, m.name, be32(data, at), expected));
+        }
+        data[at..at + 4].copy_from_slice(&new.to_be_bytes());
+    }
+    let image = if patched.is_empty() {
+        image.to_vec()
+    } else {
+        repack(image, &|var, name| if var == variant { patched.iter().find(|(n, _)| n == name).map(|(_, d)| d.clone()) } else { None })?.0
+    };
+    replace_module_any_length(&image, variant, "APFM", &module)
+}
+
 /// Pack `data` for the SDK's unpacker (`sdk/src/wayback.c`): LZSS with a
 /// window of 4095 bytes and matches of 3 to 18.  Tokens come in groups
 /// of eight behind a byte of flags, lowest bit first: 1 = a byte as it

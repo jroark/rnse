@@ -174,3 +174,58 @@ a loader from a disc on its own.  That it does so is how every update
 must work, but the boot ROM is not on any disc and what exactly it
 needs to see has not been observed (see boot-rom.md).  None of this
 has been tried on a unit.
+
+## A program behind a module
+
+`rnse staged disc.iso V575 program.bin out.iso` writes a copy of a
+193's disc on which the module `APFM` is longer: the stock module as it
+is, and behind it a program of one's own that the stock software calls
+at each of the three stages of its start (`fw::staged_module`).  It
+rests on three things, all seen with the North American disc (V575,
+software 0320) in the emulator:
+
+* **`APFM`'s entry points walk lists.**  Each of the three loads the
+  address of a list of functions into r14 with its fifth instruction
+  and calls them in turn up to a zero (stage 1: one function; stage 2:
+  three; stage 3: none).  The new module has three lists of its own
+  behind the program, the stock functions and then the program's, and
+  the three addresses in the code point at them.  Nothing else of the
+  stock code changes.  The boot ROM calls every module's entry points
+  ([boot-rom.md](boot-rom.md), "Starting the OS"), so the program runs
+  without a change to the OS or the application.
+* **There is room in flash.**  `APFM` is 0x52ec bytes at 0xb00000 and
+  the next module (`FONT`) begins at 0xe49000; the loader erases
+  0x400000-0xffffff and writes nothing else there from this disc.  The
+  program lies at the module's size rounded up to 4 KiB (0x80b06000)
+  and executes in place.
+* **The loader takes a module of another length**, and from another
+  place in the container.  The module's record in `LOADING.KWI` has its
+  offset and length, and the variant's block its count of sectors;
+  `fw::replace_module_any_length` puts the new module behind the last
+  variant's data and changes those, leaving every other module where it
+  was.  The container no longer fits between its neighbours on the
+  disc, so the copy has it at the end of the image, with the directory
+  record and the volume's size changed to match (the old one stays,
+  named by nothing).  The loader wrote `ADDR=b00000 SIZE=60a0` for a
+  program of 0x9c bytes, the software started from that flash called it
+  at stages 1, 2 and 3, and its screens were the stock software's,
+  pixel for pixel (`tests/disc.rs`,
+  `program_behind_apfm_is_installed_and_called`).
+
+The program starts with `"RNST"`, the address it is linked for, the
+addresses of its functions for the three stages (zero for none), and a
+count of patches with three words each: an address in another module
+of the variant, the long word expected there and the one to put
+(`fw::staged_patches`).  That is for the addresses of routines in the
+stock code's literal pools: a program puts a routine of its own in the
+place of one of the stock software's and calls that one itself.  A word
+that is not as expected stops the packing, so a program made for one
+build is not packed with another.
+At stage 3 the OS has not started its tasks yet (its own third entry
+is called last).  The stock software's `printf` takes its format and
+arguments on the stack, as everything built with its compiler does.
+
+Not established: the container's first 0x14 bytes are not decoded, and
+a loader that checked a length or a sum there would refuse the longer
+file (V5740002 does not).  None of this has been on a unit, and it is
+an installation in flash: see the rules on flashing in `CLAUDE.md`.
