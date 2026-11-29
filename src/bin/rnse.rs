@@ -13,8 +13,8 @@ fn usage() -> ! {
   rnse staged <disc.iso> <variant> <program.bin> <out.iso> [--index NNNN]
                                        a copy of a 193's disc with a program
                                        behind the module APFM, called at the
-                                       three stages of the stock software's
-                                       start (docs/firmware-format.md, \"A
+                                       stages of the stock software's start
+                                       (the first two on a unit: docs/firmware-format.md, \"A
                                        program behind a module\")
   rnse firmware <disc.iso> <variant> <program.bin> <out.iso> [--index NNNN]\n               [--swap <swap.bin>] [--kernel <VMLINUX.BIN>]\n                                       a copy of the disc with a program of\n                                       the SDK in the operating system's\n                                       place: installed by the disc's own\n                                       loader, started by the boot ROM at\n                                       every start (192; see \"A program in\n                                       flash\" in rnse-sdk's docs/custom-firmware.md).\n                                       --swap: what a unit without software\n                                       runs from this disc in place of the\n                                       installation (rnse-sdk's examples/swap)\n                                       --kernel: a Linux kernel in the\n                                       application's place, for\n                                       rnse-linux's linuxboot as the program\n                                       (rnse-linux's docs/linux.md; needs --swap)\n  rnse report <can-log> [--rom <out.bin>]
                                        what rnse-sdk's examples/report sent from a

@@ -137,6 +137,9 @@ pub struct Machine {
     pub bios_calls: BTreeMap<(u8, u32), u64>,
     /// Memory break of the two pools managed by boot ROM services 4/5.
     pub bios_break: [u32; 8],
+    /// Pool 0's break when a 193's APFM is called the first time (see
+    /// `next_boot_call`).
+    pool_before_apfm: Option<u32>,
     /// Address of the firmware's `printf`, if known.  The main software
     /// formats debug messages but does not send them to a serial port;
     /// with this set the emulator prints them itself.
@@ -239,7 +242,7 @@ impl Machine {
         // A display frame every 60th of a second.
         let per_ms = cpu.io.pclk_div * cpu.io.pclk_hz / 1000;
         let frame = per_ms * 1000 / 60;
-        let mut m = Machine { cpu, board: Board::for_model(model), console: Vec::new(), echo_console: true, radio_keepalive_limit_ms: 420_000, radio_keepalive_at: 0, radio_keepalives: 0, profile: None, frame_cycles: frame, resets: 0, real_rom: false, sound: None, speaker: None, decoded: VecDeque::new(), media_last: [[0; 2]; 2], next_sound: 0, watchdog: Watchdog::default(), watchdog_always: false, next_frame: frame, boot_calls: VecDeque::new(), reset_requested: false, trace_bios: false, bios_calls: BTreeMap::new(), bios_break: [0; 8], printf_hook: None, printf_hooks: Vec::new(), gps: None, drive: None, gps_fixes: 0, can_cyclic: Vec::new(), can_peers: Vec::new(), can_says: Vec::new(), can_seen: 0, can_waiting: VecDeque::new(), can_bus_free: 0, can_sending: None, ignition: false, trace_serial: false, radio: crate::dev::radio::Radio::new(), radio_present: true, panel: crate::dev::panel::Panel::new(), panel_present: true, panel_replies: VecDeque::new(), radio_replies: VecDeque::new(), panel_script: Vec::new() };
+        let mut m = Machine { cpu, board: Board::for_model(model), console: Vec::new(), echo_console: true, pool_before_apfm: None, radio_keepalive_limit_ms: 420_000, radio_keepalive_at: 0, radio_keepalives: 0, profile: None, frame_cycles: frame, resets: 0, real_rom: false, sound: None, speaker: None, decoded: VecDeque::new(), media_last: [[0; 2]; 2], next_sound: 0, watchdog: Watchdog::default(), watchdog_always: false, next_frame: frame, boot_calls: VecDeque::new(), reset_requested: false, trace_bios: false, bios_calls: BTreeMap::new(), bios_break: [0; 8], printf_hook: None, printf_hooks: Vec::new(), gps: None, drive: None, gps_fixes: 0, can_cyclic: Vec::new(), can_peers: Vec::new(), can_says: Vec::new(), can_seen: 0, can_waiting: VecDeque::new(), can_bus_free: 0, can_sending: None, ignition: false, trace_serial: false, radio: crate::dev::radio::Radio::new(), radio_present: true, panel: crate::dev::panel::Panel::new(), panel_present: true, panel_replies: VecDeque::new(), radio_replies: VecDeque::new(), panel_script: Vec::new() };
         if model == crate::board::Model::Rnse193 {
             // A bench 193 that got nothing from its software started
             // again 806 s after a program of the kit had taken over
@@ -1318,10 +1321,21 @@ impl Machine {
             // same code is still present in the later OS builds but is
             // not reached.  The OS's third entry does not return, so it
             // has to come last.
+            //
+            // On a 193 the third entry of the other modules is not
+            // called at all: a program behind APFM (`rnse staged`) on a
+            // bench unit (software 1050, 2026-11-28) counted the calls
+            // of its function in that entry's list, and there were
+            // none, while its functions of the first two stages ran.
+            // (Presumably the real ROM calls the OS's third entry in
+            // its turn, first, and never comes back.)  What the 192's
+            // ROM does there has not been measured on a unit; it stays
+            // as it was.
             let order = ["OSM", "APM", "APFM", "AUM", "FONT", "VRM", "DIG"];
             let modules: Vec<&Module> = order.iter().filter_map(|n| v.module(n)).collect();
+            let others_start = self.board.model != crate::board::Model::Rnse193;
             for (i, name) in ["init1", "init2", "start"].iter().enumerate() {
-                for m in modules.iter().filter(|m| !(i == 2 && m.name == "OSM")) {
+                for m in modules.iter().filter(|m| !(i == 2 && (m.name == "OSM" || !others_start))) {
                     self.boot_calls.push_back((format!("{} {}", m.name, name), m.entries[i]));
                 }
             }
@@ -1338,6 +1352,23 @@ impl Machine {
     fn next_boot_call(&mut self) {
         match self.boot_calls.pop_front() {
             Some((name, addr)) => {
+                // A 193's pool 0 does not keep what APFM's first entry
+                // makes of it: RAM that a program behind APFM claimed
+                // there (services 4 and 5) on a bench unit was the
+                // operating system's afterwards, its pool header where
+                // the pool had stood before, while the same claim at
+                // the second entry held (2026-11-28).  By what the real
+                // ROM undoes it is not known; here the pool is put back
+                // when the second entries begin.
+                if self.board.model == crate::board::Model::Rnse193 {
+                    if name == "APFM init1" {
+                        self.pool_before_apfm = Some(self.bios_break[0]);
+                    } else if name == "OSM init2" {
+                        if let Some(was) = self.pool_before_apfm.take() {
+                            self.bios_break[0] = was;
+                        }
+                    }
+                }
                 eprintln!("[boot] calling {} at {:08x}", name, addr);
                 self.cpu.pc = addr;
                 self.cpu.pr = 0x8000_0000 | bootrom::CALL_RETURN;

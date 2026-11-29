@@ -299,8 +299,9 @@ fn loader_installs_the_firmware_193() {
 /// A program behind the module APFM of a 193's software (`rnse staged`,
 /// docs/firmware-format.md): the disc's own loader installs the longer
 /// module from a container that has moved on the disc, the software
-/// started from that flash calls the program at each of the three
-/// stages of its start, and then runs as it does without it.
+/// started from that flash calls the program at the first two stages
+/// of its start (the third is not called on a 193), and then runs as it
+/// does without it.
 #[test]
 fn program_behind_apfm_is_installed_and_called() {
     let Some(image) = disc() else { return };
@@ -372,9 +373,11 @@ fn program_behind_apfm_is_installed_and_called() {
         };
         let mut with = run(Some(m.board.flash.clone()), nv, &new);
         let text = String::from_utf8_lossy(&with.console).into_owned();
+        // The first two stages, once each; the third is not called on a
+        // 193 (a bench unit counted, 2026-11-28: Machine::start_os).
         let at: Vec<_> = (1..=3).map(|n| text.find(&format!("behind APFM: stage {}", n))).collect();
-        assert!(at[0].is_some() && at[0] < at[1] && at[1] < at[2], "{}: the stages in the log: {:?}", v.name, at);
-        assert_eq!(text.matches("behind APFM").count(), 3, "{}: each stage once", v.name);
+        assert!(at[0].is_some() && at[0] < at[1] && at[2].is_none(), "{}: the stages in the log: {:?}", v.name, at);
+        assert_eq!(text.matches("behind APFM").count(), 2, "{}: each stage once", v.name);
         let mut without = run(None, v, &image);
         assert_eq!(with.render().2, without.render().2, "{}: the screen with the program and without", v.name);
         for m in [&mut with, &mut without] {

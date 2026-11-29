@@ -180,9 +180,9 @@ has been tried on a unit.
 `rnse staged disc.iso V575 program.bin out.iso` writes a copy of a
 193's disc on which the module `APFM` is longer: the stock module as it
 is, and behind it a program of one's own that the stock software calls
-at each of the three stages of its start (`fw::staged_module`).  It
-rests on three things, all seen with the North American disc (V575,
-software 0320) in the emulator:
+at the stages of its start (`fw::staged_module`).  It
+rests on three things, first seen with the North American disc (V575,
+software 0320) in the emulator, and since then on a bench unit (below):
 
 * **`APFM`'s entry points walk lists.**  Each of the three loads the
   address of a list of functions into r14 with its fifth instruction
@@ -208,7 +208,7 @@ software 0320) in the emulator:
   record and the volume's size changed to match (the old one stays,
   named by nothing).  The loader wrote `ADDR=b00000 SIZE=60a0` for a
   program of 0x9c bytes, the software started from that flash called it
-  at stages 1, 2 and 3, and its screens were the stock software's,
+  at stages 1 and 2, and its screens were the stock software's,
   pixel for pixel (`tests/disc.rs`,
   `program_behind_apfm_is_installed_and_called`).
 
@@ -221,11 +221,36 @@ stock code's literal pools: a program puts a routine of its own in the
 place of one of the stock software's and calls that one itself.  A word
 that is not as expected stops the packing, so a program made for one
 build is not packed with another.
-At stage 3 the OS has not started its tasks yet (its own third entry
-is called last).  The stock software's `printf` takes its format and
+The stock software's `printf` takes its format and
 arguments on the stack, as everything built with its compiler does.
 
-Not established: the container's first 0x14 bytes are not decoded, and
-a loader that checked a length or a sum there would refuse the longer
-file (V5740002 does not).  None of this has been on a unit, and it is
-an installation in flash: see the rules on flashing in `CLAUDE.md`.
+**On a unit** (a bench 193, V575 software 1050 from the disc of index
+0230, 2026-11-28; the programs are rnse-sdbridge's `aastock/diag.c`):
+
+* The loader of that disc takes the longer module, the boot ROM starts
+  the software from that flash, and the software runs as before: a
+  program whose three functions only return ran beside it unnoticed.
+  A disc left in the drive at its own index is not taken again.
+* **Stage 1 is called, and is too early to claim RAM.**  A claim of
+  the boot ROM's pool 0 made there (services 4 and 5, where the pool
+  stood as the emulator has it) did not hold: the operating system's
+  own pool header was in that RAM afterwards.  What undoes it is not
+  known.
+* **Stage 2 is where a program claims RAM and describes tasks**, as
+  the stock modules do.  The program's function runs behind `APFM`'s
+  own; the pool stood at 0x0caf0fe8 then, as in the emulator.  A task
+  described there (the OS's service 30) was started with the OS's own.
+* **Stage 3 is not called.**  The program counted the calls of its
+  function in the third entry's list: none.  What a program would do
+  there (the tick handler's slot, for one) it does from its task once
+  the software runs: the table of handlers was at 0x8e8d0400 with the
+  tick handler 0x804cc3e4 in it, as in the emulator.
+
+The emulator's stand-in for the boot ROM follows the last three
+(`Machine::start_os`): a 193's other modules get no third call, and
+pool 0 is put back to where it stood before `APFM`'s first entry when
+the second entries begin.
+
+Not established: the container's first 0x14 bytes are not decoded
+(V5740002 takes the longer file).  It is an installation in flash: see
+the rules on flashing in `CLAUDE.md`.

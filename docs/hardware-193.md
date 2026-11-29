@@ -571,8 +571,12 @@ The OS and the other modules have the same structure as on the 192
 the debug log), with two differences in how they are started:
 
 * The boot ROM, not the OS, calls every module's entry points: stage 1
-  of each module in directory order, then stage 2, then stage 3, with
-  the OS's third entry (which never returns) last.  The 192's first OS
+  of each module in directory order, then stage 2, and then the OS's
+  third entry, which never returns.  The other modules' third entries
+  are not called on a unit (a program behind `APFM` counted, on a bench
+  193 with software 1050: [firmware-format.md](firmware-format.md), "A
+  program behind a module"); the emulator called them until that was
+  known, and the software runs the same without.  The 192's first OS
   (V220) does this for the other modules itself; the same routine is
   still in the 193's OS but nothing calls it (V222, the later 192
   software, already works the new way).  The order matters: the application's
@@ -692,7 +696,8 @@ the addresses are this build's.
   copy at 0x8eacdca8).  A key hidden at only one of these places still
   reaches the interface.
 * **The tick:** handler 0x804cc3e4 in the table at 0x8e8d0400 (slot
-  0x400 >> 5), in place by `APFM`'s stage 3.
+  0x400 >> 5), in place once the OS runs (read on a bench unit with
+  software 1050 too, by a task).
 * **Planes:** the OS sets every plane's registers when it starts the
   display, and writes the priority register (+0x18) when its screens
   change: 0x7ed43a10 during its start, 0xfed43a18 with its interface

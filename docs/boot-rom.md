@@ -366,7 +366,10 @@ and calls the same three entry points of every other module at the
 matching stage.  Every later software, including the North American one
 for the same hardware (V222), expects the boot ROM to do that: stage 1
 of every module in directory order, then stage 2, then stage 3, with the
-OS's third entry last.  The routine that did it is still in those OS
+OS's third entry last.  (So the stand-in does it on the 192.  A 193's
+boot ROM was found not to call the other modules' third entries at all:
+[hardware-193.md](hardware-193.md), "Main software".  Whether a 192's
+does has not been measured on a unit.)  The routine that did it is still in those OS
 builds but is not reached.  Without the calls the OS runs alone: its
 tasks start and it talks to the radio processor and the faceplate, but
 the application never asks it to draw anything and the screen stays
