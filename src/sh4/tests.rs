@@ -297,6 +297,33 @@ fn exception_in_delay_slot_restarts_at_the_branch() {
 }
 
 #[test]
+fn ldc_to_sr_in_a_delay_slot_is_a_slot_illegal_instruction() {
+    // 0x1000: rts ; ldc r4,sr.  The processor takes exception 0x1a0 at
+    // the branch and SR is not written (seen on a bench 193, 2026-11-29).
+    let mut ram = Ram(vec![0; 0x10000]);
+    ram.write16(0x1000, 0x000b);
+    ram.write16(0x1002, 0x440e);
+    let mut cpu = Cpu::new();
+    cpu.set_sr(SR_MD);
+    cpu.vbr = 0x8000_3000;
+    cpu.pc = 0x8000_1000;
+    cpu.pr = 0x8000_2000;
+    cpu.r[4] = SR_MD | 0xf0;
+    cpu.step(&mut ram);
+    assert_eq!(cpu.io.expevt, 0x1a0);
+    assert_eq!(cpu.spc, 0x8000_1000);
+    assert_eq!(cpu.pc, 0x8000_3100);
+    assert_eq!(cpu.ssr, SR_MD, "SR was not written");
+    // Outside a delay slot it is an instruction like any other.
+    let mut cpu = Cpu::new();
+    cpu.set_sr(SR_MD);
+    cpu.pc = 0x8000_1002;
+    cpu.r[4] = SR_MD | 0xf0;
+    cpu.step(&mut ram);
+    assert_eq!(cpu.sr, SR_MD | 0xf0);
+}
+
+#[test]
 fn user_mode_cannot_touch_privileged_space() {
     let mut ram = Ram(vec![0; 0x10000]);
     ram.write16(0x1000, 0x6012); // mov.l @r1,r0
