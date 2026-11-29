@@ -214,7 +214,11 @@ driver.
   behind its own in memory.  7 (with 0 or 1 in the low bits) is used
   for the main picture and its pop-up lists while menus are shown; what
   it selects is not known, and the emulator shows such planes without
-  blending.  The A bit of ARGB 1555 pixels is not interpreted.
+  blending.  The A bit of ARGB 1555 pixels is not interpreted.  Nor
+  does it count for the transparent colour: on a bench 193 (2026-11-29)
+  a plane in front with transparent colour 0x8000 let the planes behind
+  it through wherever its pixels were black (0x0000), and with bit 14
+  of its mode set (no transparent colour) it did not.
 * Plane priority register (+0x18): eight nibbles, each naming a plane
   and enabling it with bit 3; the lowest nibble is the front.  (The OS
   puts its blended overlays in the low nibbles and the alpha planes in

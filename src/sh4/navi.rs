@@ -857,7 +857,13 @@ impl Navi {
                     let rgb = if format != 0 {
                         let a = (p.addr & 0x1fff_ffff) + (my * p.stride + mx) * 2;
                         let v = (mem(a) as u32) << 8 | mem(a + 1) as u32;
-                        if keyed && v == p.transparent & 0xffff {
+                        // ARGB 1555: the A bit does not count, in the
+                        // pixel or in the colour.  (A bench 193 showed
+                        // the planes behind through the black, 0x0000,
+                        // of a plane whose transparent colour was
+                        // 0x8000: 2026-11-29.)
+                        let bits = if format == 2 { 0x7fff } else { 0xffff };
+                        if keyed && v & bits == p.transparent & bits {
                             continue;
                         }
                         if format == 2 {
