@@ -200,6 +200,9 @@ driver.
   data enable (215) and at line 32, and that is what the emulator shows.
 * Eight planes at +0x100 * n: mode at +0x00 (bits 1:0 = 8 bpp with
   palette, RGB 565 or ARGB 1555; bits 9:8 = which of four palettes;
+  3 in the low two bits = YCbCr 4:2:2, two pixels in a 32-bit word, Cb
+  Y0 Cr Y1: rnse-sdbridge's viewer draws so on plane 2 of a 193 in a
+  car, mode 0x04004003;
   bits 14:12 = how the plane is laid over those behind it: bit 14 = no
   transparent colour, 1 in the low two = alpha blending), memory width
   +0x04, alpha +0x08, size +0x10/+0x14, position +0x18/+0x1c, surface
