@@ -474,9 +474,10 @@ See [boot-rom.md](boot-rom.md).
   does not send the 0x87 frames.
 * 0xff926000, to the faceplate controller: an ordinary SCIF (control
   +0x08, transmit +0x0c, status +0x10, receive +0x14, FIFO control
-  +0x18, receive count +0x20).  Same frames as on the 192; the OS sends
-  commands 0x02, 0x03, 0x06, 0x07, 0x09 and 0x0a once the controller has
-  announced itself with 0x0f.
+  +0x18, receive count +0x20).  Same protocol as the 192 (`src/dev/panel.rs`);
+  the OS sends commands 0x02, 0x03, 0x0a, 0x09, 0x06 (init) and then
+  0x06 (dimmer) / 0x07 (lamps) once the controller has announced itself
+  with 0x0f and been acknowledged with 0x15.
   Set-up by the OS: control 0, FIFO control 6 (both FIFOs held empty),
   status flags cleared, mode 0x0020 (8 bits, even parity), bit rate
   0xa1; then the controller's reset line (bit 1 of 0xff909004) goes

@@ -1276,13 +1276,15 @@ fn ui(path: &str, rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 log_sent = m.console.len();
             }
             s.status = format!(
-                "{{\"what\":{},\"seconds\":{:.2},\"speed\":{:.0},\"ignition\":{},\"disc\":{},\"display\":{},\"stopped\":{},\"note\":{}}}",
+                "{{\"what\":{},\"seconds\":{:.2},\"speed\":{:.0},\"ignition\":{},\"disc\":{},\"display\":{},\"lamps\":{},\"flash\":{},\"stopped\":{},\"note\":{}}}",
                 json_str(&what),
                 m.cpu.cycles as f64 / m.cycles_per_ms() as f64 / 1000.0,
                 speed,
                 ignition,
                 disc_in,
                 m.display_pos(),
+                m.panel.active_lamps(),
+                m.panel.lamps_flash,
                 stopped.as_deref().map(json_str).unwrap_or_else(|| "null".into()),
                 json_str(&note)
             );

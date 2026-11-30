@@ -20,6 +20,7 @@
   .zone.round { border-radius: 50%; }
   .zone:hover { background: rgba(255, 60, 40, .10); }
   .zone.down { background: rgba(255, 60, 40, .28); }
+  .zone.lit { box-shadow: inset 0 0 0 2px rgba(255, 60, 40, .85), 0 0 10px rgba(255, 60, 40, .45); }
   body.debug .zone { outline: 1px solid #3cf; }
   #bar { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 14px 0 8px; }
   button { background: #222226; color: #ddd; border: 1px solid #3a3a40; border-radius: 6px; padding: 6px 12px; font: inherit; cursor: pointer; }
@@ -129,6 +130,7 @@ const KEYS = [
 const KNOBS = [["SELECT", "main", 1437, 400, 106], ["POWER", "volume", 1472, 787, 72]];
 
 const unit = document.getElementById("unit");
+const zones = {};
 // The emulator runs in a worker; events go to it as text.
 const worker = new Worker("worker.js");
 const send = (text) => worker.postMessage({ type: "input", text });
@@ -145,6 +147,7 @@ function addZone(name, x0, y0, x1, y1, round) {
   z.addEventListener("pointerup", up);
   z.addEventListener("pointercancel", up);
   unit.appendChild(z);
+  zones[name] = z;
   return z;
 }
 for (const [name, x0, y0, x1, y1] of KEYS) addZone(name, x0, y0, x1, y1, false);
@@ -220,6 +223,11 @@ worker.onmessage = (e) => {
     ign.classList.toggle("on", !!st.ignition); ign.textContent = "Ignition " + (st.ignition ? "on" : "off");
     disc.classList.toggle("on", !!st.disc); disc.textContent = st.disc ? "Disc in drive" : "No disc";
     unit.classList.toggle("open", st.display !== undefined && st.display < 894);
+    const lamps = st.lamps || 0;
+    zones.SOFT_TR.classList.toggle("lit", !!(lamps & 0x04));
+    zones.SOFT_TL.classList.toggle("lit", !!(lamps & 0x08));
+    zones.SOFT_BR.classList.toggle("lit", !!(lamps & 0x10));
+    zones.SOFT_BL.classList.toggle("lit", !!(lamps & 0x20));
     document.getElementById("status").textContent =
       `${st.what} · ${(st.seconds || 0).toFixed(1)} s emulated · ${(m.speed || 0).toFixed(0)} % speed` + (st.stopped ? " · STOPPED: " + st.stopped : "");
     document.getElementById("note").textContent = st.note || "";

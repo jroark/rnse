@@ -999,9 +999,9 @@ impl Machine {
             }
         }
         let now = self.cpu.cycles;
-        // One character on the line: ten bits at 9600 baud (assumed
-        // from the 192's divisor of 95 and a 14.7456 MHz clock).
-        let char_time = self.cycles_per_ms() * 10 / 96 * 10;
+        // One character on the line: eleven bits at 9600 baud (8E1: 1 start,
+        // 8 data, even parity, 1 stop; ~1.146 ms per byte).
+        let char_time = self.cycles_per_ms() * 110 / 96;
         let uart: &mut dyn SerialPort = match self.cpu.io.navi.as_mut() {
             Some(navi) => &mut navi.panel_scif,
             None => &mut self.board.uart[3],
