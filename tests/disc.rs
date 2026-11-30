@@ -121,7 +121,7 @@ fn mp3_from_a_card_plays_on_the_192() {
     assert_eq!(m.run(3_000 * ms), Stop::Budget, "{}: {:?}", v.name, m.cpu.fault);
     press(&mut m, "SOFT_TR");
     assert_eq!(m.run(2_000 * ms), Stop::Budget, "{}: {:?}", v.name, m.cpu.fault);
-    assert!(m.panel_knob("main", 1));
+    assert!(m.panel_knob("main", -1));
     assert_eq!(m.run(1_500 * ms), Stop::Budget, "{}: {:?}", v.name, m.cpu.fault);
     press(&mut m, "SELECT");
     for _ in 0..40 {
@@ -572,7 +572,7 @@ fn mp3_from_a_card_plays() {
     assert_eq!(m.run(3_000 * ms), Stop::Budget, "{}: {:?}", v.name, m.cpu.fault);
     press(&mut m, "SOFT_TR");
     assert_eq!(m.run(3_000 * ms), Stop::Budget, "{}: {:?}", v.name, m.cpu.fault);
-    assert!(m.panel_knob("main", 1));
+    assert!(m.panel_knob("main", -1));
     assert_eq!(m.run(1_500 * ms), Stop::Budget, "{}: {:?}", v.name, m.cpu.fault);
     press(&mut m, "SELECT");
     // It starts a few seconds after this, sooner or later with the
@@ -728,13 +728,13 @@ fn pin_lock_shows_the_pin_entry_screen() {
 
     // Enter the right PIN (1234) and press SELECT on O.K.: the real
     // firmware AES-128 decode + memcmp accepts it and unlocks the unit.
-    // On this dial, negative detents move clockwise (1 -> 2 -> 3 -> 4).
+    // Positive detents turn clockwise (1 -> 2 -> 3 -> 4).
     press(&mut locked, "SELECT"); // 1
-    turn(&mut locked, -1);
+    turn(&mut locked, 1);
     press(&mut locked, "SELECT"); // 2
-    turn(&mut locked, -1);
+    turn(&mut locked, 1);
     press(&mut locked, "SELECT"); // 3
-    turn(&mut locked, -1);
+    turn(&mut locked, 1);
     press(&mut locked, "SELECT"); // 4
     press(&mut locked, "SELECT"); // O.K.
     assert_eq!(locked.run(2_000 * ms), Stop::Budget);

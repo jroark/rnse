@@ -417,46 +417,62 @@ step is an assumption).  The volume knob's direction bit means
 ### Faceplate (channel 3)
 
 Keys, the two rotary encoders and the lighting belong to a controller in
-the faceplate.  Protocol, key table and what is still unknown are
-described in [`src/dev/panel.rs`](../src/dev/panel.rs).  In short: frames
-are `command, L, data, sum` where L is the index of the last byte; each
-is answered with 0x15, or with 0x16 and a frame in return.  The
-controller announces itself with command 0x0F, after which the unit
-configures it (commands 0x02, 0x03, 0x0A, 0x09), sets the lighting (0x06,
-repeated while fading, and 0x07) and waits for key state (0x0C, six
-bytes, one bit per key) and encoder (0x0D) frames.
+the faceplate (on the 192 a Fujitsu MB90561A over a 9-pin connector,
+documented in detail by the [rns-e project](https://github.com/RedRoserade/rns-e)
+by André Carvalho).  Protocol, key table and timing are described in
+[`src/dev/panel.rs`](../src/dev/panel.rs).  In short: frames are
+`command, L, data, sum` where L is the index of the last byte; each is
+answered with `0x15`, or (once online) with `0x16` and a frame in
+return, or with `0x18` carrying a 1-byte NAK flag (`0x01` checksum,
+`0x04` address, `0x40` length, `0x80` state B).  The controller
+announces itself with `0x0F` every ~52.6 ms while ignoring input until
+the unit sends `0x15` (`0x16` during announce enters state B,
+broadcasting `18 03 80 9B` every ~53.6 ms after a 258 ms delay).  The
+unit then configures it (`0x02`, `0x03`, `0x0A`, `0x09`), sets the
+lighting (`0x06`, repeated while fading, and `0x07`) and waits for
+edge-driven key state (`0x0C`, six bytes, one bit per key, up to 4
+retries at ~58.8 ms) and encoder (`0x0D`, four bytes: volume on byte 0,
+select on byte 2, bit 7 = 0 for clockwise and 1 for counter-clockwise on
+both knobs, up to 4 retries at ~56.7 ms) frames.
 
 The screen's lighting is this controller's.  On a unit, a program that
 held the controller in reset had a dark screen, the picture being
 there all the while, and the screen lit when the controller was started
-and given its settings again.  The emulator shows a black picture
-accordingly: from a reset of the controller until a command 0x06 with
-a level that is not zero (which of the six levels is the screen's is
-not known).  The boot ROM gives the controller its settings before it
-starts anything, a loader from a disc included.
+and given its settings again.  Command `0x06` carries three PWM
+channels (`A, B', C, A', B, C'`), where `B'` dims the four softkey
+indicators (`0x0004..0x0020`, period `0x09B0`), `C'` dims the main
+button backlight and both dials (`0x0040..0x0100`, period `0x3070`), and
+`A'`/`B'` follow display brightness (CAN `0x635` byte 0) while `C'`
+follows KL58s (byte 1).  The emulator shows a black picture from a reset
+of the controller until `0x06` gives display channels `A'` or `B'` a
+non-zero on-time (so the init `0x06`, which has `C = 0x3070` and zero
+on-times, keeps it dark).  The boot ROM gives the controller its
+settings before it starts anything, a loader from a disc included.
 
-The power button is not among the keys: it has to work while the main
-processor is off, so it presumably goes to the radio processor.
+The power/mute button (volume knob push) is not among the keys or wired
+to the faceplate MCU: it shunts connector pin 7 directly to ground (pin 2)
+for the main unit to sense.
 
 The controller's reset line is bit 0 of the 32-bit latch at 0x16000004,
 low = reset (the other bits the OS sets there, 0x04, 0x08, 0x10, 0x20
 and 0x40, are unidentified).  The OS starts with the line low, sets the
 port up with its transmitter and receiver off, raises the line and
-switches the port on; the controller's 0x0F follows.  Whenever the OS
-has sent a command frame it starts a one-second timer that any byte
-from the controller cancels; when it runs out the OS prints `fpdrv hard
-reset`, pulses the line low for one tick and expects the start-up
-again.  (The emulated controller used to answer in no time at all, that
-is before the timer was started, which left the timer running after the
-last frame and produced such a reset a few seconds after every start.  It now
-answers after the time the bytes take on the line.)
+switches the port on; the controller's 0x0F follows (~40 ms later on a
+real 192 panel).  Whenever the OS has sent a command frame it starts a
+one-second timer that any byte from the controller cancels; when it runs
+out the OS prints `fpdrv hard reset`, pulses the line low for one tick
+and expects the start-up again.  (The emulated controller used to answer
+in no time at all, that is before the timer was started, which left the
+timer running after the last frame and produced such a reset a few
+seconds after every start.  It now answers after the time the bytes
+take on the line.)
 
 Format.  The radio processor's channel has mode 0 (eight bits, no
-parity), the faceplate's 0x0011 (a parity bit).  The boot ROM and the
-OS set channel 1 the same way: control 0, mode 0, divisor 0x5f, 0 to
-+0x0c and +0x0e, 0x0104 to the status, 0x8000 and then 0 to +0x0c,
-and control 0x0058.  A unit's radio processor answered nothing that
-was sent in the faceplate's format.
+parity), the faceplate's 0x0011 (8 bits, even parity: 8E1).  The boot
+ROM and the OS set channel 1 the same way: control 0, mode 0, divisor
+0x5f, 0 to +0x0c and +0x0e, 0x0104 to the status, 0x8000 and then 0 to
++0x0c, and control 0x0058.  A unit's radio processor answered nothing
+that was sent in the faceplate's format.
 
 Bit rates.  All four serial channels in use have divisor 0x5f (channels
 1 and 3 and the loader's use of 5) or 0x1f (the application's use of
@@ -465,10 +481,9 @@ channel 5), a ratio of three as between 9600 and 28800, or 38400 and
 bit/s from its 50 MHz peripheral clock, so 9600 it is if both
 faceplates talk at the same rate; that makes the companion chip's
 serial clock 14.7 MHz, a quarter of the 58.8 MHz peripheral clock.
-Format on the 193: 8 bits, even parity (the 192's mode value 0x0011
-presumably says the same).  The emulator does not model bit rates or
-parity beyond delaying the faceplate's answers by ten bit times a byte
-at 9600.
+Format on both units is 9600 baud, 8E1 (11 bit times, ~1.146 ms a byte).
+The emulator does not check parity bits, and models the link timing by
+delaying the faceplate's answers by eleven bit times a byte at 9600.
 
 ## CAN
 
