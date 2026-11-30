@@ -76,6 +76,34 @@ on a rising flag, and a read stopped early leaves a stray word behind that spoil
 next one. Each was found on the unit, then modelled in the emulator, which now
 reproduces the unit's screens.
 
+## Three bridges
+
+The bridge is the one part that has to be built. Three have run, each a single
+board between the phone and the unit's SD slot; they differ in how the phone
+reaches them and in how Android Auto gets started.
+
+| | Raspberry Pi Pico | ESP32-S3 | Pico W board |
+|---|---|---|---|
+| The board | an RP2040 board | an ESP32-S3 development board (16 MB flash, 8 MB PSRAM) | an RP2350 with the Pico W's radio (a Waveshare RP2350B-Plus-W) |
+| The phone reaches it | by a USB cable: the board is the phone's USB host | over Wi-Fi: the board is an access point | over Wi-Fi: the board is an access point |
+| Android Auto starts | when the phone is plugged in | by hand, from a developer setting on the phone ("head unit server") | by itself over Bluetooth, once the phone has been paired |
+| The SD card side | programmable I/O, on the unit's clock | a camera interface, two SPI controllers and a core of its own | programmable I/O, the Pico's own code |
+| Reaches the slot by | a card extension's ribbon, three resistors | wires soldered to the slot's contacts inside the unit | the Pico's three lines and resistors |
+| Has run on | a 192 (10 to 13 pictures a second) and a 193 (30) | a 193 (25 to 30, with sound) | a 193 (25 to 30, with sound), also [inside the stock software](#beside-the-stock-software) |
+| Where it falls short | a cable to the phone, and 5 V for it | the start by hand; no classic Bluetooth to do better | its radio chip stops answering now and then and the board starts again: half a minute without a picture |
+| More | [A bridge on a Raspberry Pi Pico](#a-bridge-on-a-raspberry-pi-pico), [Building one](#building-one) | [The whole bridge on an ESP32-S3](#the-whole-bridge-on-an-esp32-s3) | [The whole bridge on a Pico W board](#the-whole-bridge-on-a-pico-w-board) |
+
+- **The Pico** is the one that has run longest and on both units, and the only one
+  tried on a 192. It needs the phone on a cable.
+- **The ESP32-S3** was the first without a cable. It cannot ring the phone over
+  Bluetooth, so somebody has to start Android Auto on the phone each time.
+- **The Pico W board** is the one to build for a car: no cable, nothing to do on the
+  phone after pairing, and the card side is the Pico's. Its open fault is the radio
+  chip, described in its section.
+
+All three use the same viewer on the unit and the same card format, and each needs a
+head unit certificate of its own, which is not supplied.
+
 ## A bridge on a Raspberry Pi Pico
 
 ![A Raspberry Pi Pico wired to slot 1](/media/sdbridge-in-slot.jpg "The bridge prototype: a Raspberry Pi Pico on an SD card extension in slot 1, with a resistor in each signal line. The display stays open while the ribbon is in.")
