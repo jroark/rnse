@@ -1,6 +1,6 @@
 title: Android Auto
 order: 77
-summary: A phone's Android Auto on an RNS-E's own display, decoded by its own processor and driven by its own knob, through a small board in an SD slot: on the 192 since 18 November, on the 193 since 21 November, and since 23 November over Wi-Fi from a single ESP32-S3.
+summary: A phone's Android Auto on an RNS-E's own display, decoded by its own processor and driven by its own knob, through a small board in an SD slot: on the 192 since 18 November, on the 193 since 21 November, since 23 November over Wi-Fi from a single ESP32-S3, and since 29 November inside the 193's own software, which goes on running beside it.
 ---
 **A 192 can be an Android Auto head unit.** On 18 November a phone's Google Maps ran
 on the bench unit's own display at 10 to 13 pictures a second, decoded by the unit's
@@ -10,7 +10,11 @@ the unit's own sound. On 21 November it ran on a **193** too, full screen at the
 phone's own 30 pictures a second ([on the 193](#on-the-193)). On 23 November a single
 **ESP32-S3** took the place of the bridge and of the phone's cable: the phone reaches
 it over Wi-Fi, and it is itself the SD card the unit reads
-([the whole bridge on an ESP32-S3](#the-whole-bridge-on-an-esp32-s3)).
+([the whole bridge on an ESP32-S3](#the-whole-bridge-on-an-esp32-s3)). And on 29
+November Android Auto ran **inside the 193's own software**: no disc to start it,
+the radio, the keys and the display's motor all still the unit's own, and Android
+Auto one more screen to switch to
+([beside the stock software](#beside-the-stock-software)).
 
 This page follows how it got there: whether the 192 could decode the video at all,
 how fast an SD slot can carry it, the bridge between the phone and the slot, the
@@ -336,3 +340,90 @@ Not done yet:
 - **The picture.** The phone sends its video at 200 to 400 KB/s over this link, and
   the picture looks compressed; why the phone chooses so low a rate is not known yet.
 - **Power and a home for the board** in the car.
+
+## Beside the stock software
+
+Everything above starts Android Auto as a program of its own, from a disc or a card,
+with the unit's software gone while it runs. On 29 November, on the bench 193 (North
+American, the last software Audi released for it, index 0230), Android Auto ran
+**as part of that software**: installed like a software update, with the stock
+software going on beside it.
+
+- **Nothing to start.** The unit comes up as it always does. When the bridge has a
+  phone, Android Auto's picture comes in front by itself.
+- **The stock software keeps running.** Radio, the CAN bus, the display's motor and
+  the disc's eject key are its own throughout; the display opens and the disc comes
+  out with Android Auto in front.
+- **MEDIA held for a second and a half** switches between Android Auto and the
+  stock screens. The function keys beside the display (RADIO, NAME, TEL, NAV, INFO,
+  CAR, SETUP, and a short MEDIA) stay the stock software's: pressed with Android
+  Auto in front, they bring its screen for that key back.
+- **The select knob and the other keys drive the phone** while Android Auto is in
+  front; the volume knob is always the unit's.
+- **The phone's sound plays through the unit's amplifier**, at the volume of the
+  unit's own knob, while Android Auto is in front; back on the stock screens, the
+  radio is back.
+- **25 to 30 pictures a second**, some 21 to 30 ms to decode one and 2 to 5 ms to
+  show it, with a third of the processor idle.
+
+**How it gets in.** The stock software is made of modules, each with a list of
+routines that are called as the unit starts. A small program is packed behind one of
+them (`rnse staged`, in the [emulator](/the-emulator/)), so that the unit's own
+update loader installs it from a disc with everything else, and the stock software
+calls it at its start. From there it claims some memory the way the stock modules
+claim theirs, starts two tasks among the stock software's own, and puts itself in
+front of the one-millisecond tick. Two words of the stock software are changed: the
+entries of the faceplate driver's table for a report of the keys and of the knobs,
+so that the program sees them first.
+
+**The picture** is a plane of the display unit that the stock software leaves
+unused, put in front of its own planes; the stock software goes on drawing behind
+it. **The bridge** is read with the kit's own SD code on the host the stock driver
+has, the two taking turns under the stock driver's own lock. **The sound** goes out
+of the chip's own sound interface, and the amplifier is asked for it through the
+stock software's own line to the radio processor.
+
+**What the unit taught the emulator.** The first image started the unit again half a
+second after every start, ten times, until the boot ROM asked for its disc. The
+emulator had run it without complaint. The cause was one instruction: a write to the
+processor's status register placed in the delay slot of a return, which a real SH-4
+answers with an exception, and the emulator did not. It was found by halving the
+program over the CAN bus, a minute a try, and the emulator has the exception now.
+Three more things went the same way:
+
+- A plane with a "transparent colour" that no pixel was meant to have let the stock
+  screens show through wherever the picture was black: the top bit of a pixel does
+  not count for that comparison.
+- The stock software leaves the processor's caches in a mode where one range of
+  addresses is written straight through to memory. The decoder ran far slower there
+  than it does from a disc, until the whole program was moved to the range the stock
+  software's own navigation uses.
+- With no navigation disc in the drive, the stock navigation sets the display's
+  planes up anew every five seconds for as long as it is the mode the unit is in,
+  and the stock screen flashed through Android Auto now and then. The program now
+  notices the pattern and takes the stock software out of that mode with a key
+  press of its own making, and puts it back when the stock screens return.
+
+**Installing without a disc.** After the first install, every later version went
+into the unit over the CAN bus: a small program pushed to the SD loader rewrites
+just the flash blocks of that one module, after checking that nothing else is in
+them. A wrong version costs a minute, not a disc. It writes the unit's flash, and
+it is a tool for a bench, not something a unit should carry.
+
+Not done, and what is not yet right:
+
+- **Only this one unit and software.** The European 193 variants have two more
+  modules that take their memory after the program has claimed its own, and do not
+  run yet.
+- **The steering wheel's keys** work in the emulator; no car has sent them yet.
+- **The sound runs dry now and then**, mostly as a session starts.
+- **The bridge's Wi-Fi.** The bridge in these runs was a single RP2350 board with
+  Wi-Fi and Bluetooth, which starts wireless Android Auto without touching the
+  phone. Its Wi-Fi chip stops answering every few minutes to every twenty, and the
+  board starts itself again: the picture freezes and is back in half a minute. The
+  cause is not found.
+- **It has not been in a car.**
+
+The program is the `aastock/` directory of
+[rnse-sdbridge](https://github.com/jroark/rnse-sdbridge), with a longer account of
+what the unit showed in its `docs/android-auto.md`.
