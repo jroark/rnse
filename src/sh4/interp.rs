@@ -543,6 +543,9 @@ impl Cpu {
                 }
                 0x07 | 0x17 | 0x27 | 0x37 | 0x47 | 0x87 | 0x97 | 0xa7 | 0xb7 | 0xc7 | 0xd7 | 0xe7 | 0xf7 => {
                     // LDC.L @Rn+,xx
+                    if m == 0 {
+                        self.no_slot()?;    // to SR: not in a delay slot
+                    }
                     if m != 1 {
                         self.need_priv()?;
                     }
@@ -614,6 +617,12 @@ impl Cpu {
                 }
                 0x0e | 0x1e | 0x2e | 0x3e | 0x4e | 0x8e | 0x9e | 0xae | 0xbe | 0xce | 0xde | 0xee | 0xfe => {
                     // LDC Rn,xx
+                    if m == 0 {
+                        // To SR: a slot illegal instruction in a delay
+                        // slot (a bench 193 restarted on `rts; ldc r4, sr`,
+                        // 2026-11-29).
+                        self.no_slot()?;
+                    }
                     if m != 1 {
                         self.need_priv()?;
                     }
@@ -791,7 +800,8 @@ impl Cpu {
             },
 
             0x9 => {
-                // MOV.W @(disp,PC),Rn
+                // MOV.W @(disp,PC),Rn (PC-relative: not in a delay slot)
+                self.no_slot()?;
                 let a = self.pc.wrapping_add(2).wrapping_add(((op & 0xff) as u32) << 1);
                 self.r[n] = self.read16(bus, a)? as i16 as i32 as u32;
             }
@@ -826,6 +836,7 @@ impl Cpu {
                     0x6 => self.r[0] = self.read32(bus, self.gbr.wrapping_add(imm << 2))?,
                     0x7 => {
                         // MOVA
+                        self.no_slot()?;
                         self.r[0] = (self.pc.wrapping_add(2) & !3).wrapping_add(imm << 2);
                     }
                     0x8 => self.set_t(self.r[0] & imm == 0),
@@ -855,7 +866,8 @@ impl Cpu {
             }
 
             0xd => {
-                // MOV.L @(disp,PC),Rn
+                // MOV.L @(disp,PC),Rn (PC-relative: not in a delay slot)
+                self.no_slot()?;
                 let a = (self.pc.wrapping_add(2) & !3).wrapping_add(((op & 0xff) as u32) << 2);
                 self.r[n] = self.read32(bus, a)?;
             }

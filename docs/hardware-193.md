@@ -200,6 +200,9 @@ driver.
   data enable (215) and at line 32, and that is what the emulator shows.
 * Eight planes at +0x100 * n: mode at +0x00 (bits 1:0 = 8 bpp with
   palette, RGB 565 or ARGB 1555; bits 9:8 = which of four palettes;
+  3 in the low two bits = YCbCr 4:2:2, two pixels in a 32-bit word, Cb
+  Y0 Cr Y1: rnse-sdbridge's viewer draws so on plane 2 of a 193 in a
+  car, mode 0x04004003;
   bits 14:12 = how the plane is laid over those behind it: bit 14 = no
   transparent colour, 1 in the low two = alpha blending), memory width
   +0x04, alpha +0x08, size +0x10/+0x14, position +0x18/+0x1c, surface
@@ -214,7 +217,11 @@ driver.
   behind its own in memory.  7 (with 0 or 1 in the low bits) is used
   for the main picture and its pop-up lists while menus are shown; what
   it selects is not known, and the emulator shows such planes without
-  blending.  The A bit of ARGB 1555 pixels is not interpreted.
+  blending.  The A bit of ARGB 1555 pixels is not interpreted.  Nor
+  does it count for the transparent colour: on a bench 193 (2026-11-29)
+  a plane in front with transparent colour 0x8000 let the planes behind
+  it through wherever its pixels were black (0x0000), and with bit 14
+  of its mode set (no transparent colour) it did not.
 * Plane priority register (+0x18): eight nibbles, each naming a plane
   and enabling it with bit 3; the lowest nibble is the front.  (The OS
   puts its blended overlays in the low nibbles and the alpha planes in
@@ -571,8 +578,12 @@ The OS and the other modules have the same structure as on the 192
 the debug log), with two differences in how they are started:
 
 * The boot ROM, not the OS, calls every module's entry points: stage 1
-  of each module in directory order, then stage 2, then stage 3, with
-  the OS's third entry (which never returns) last.  The 192's first OS
+  of each module in directory order, then stage 2, and then the OS's
+  third entry, which never returns.  The other modules' third entries
+  are not called on a unit (a program behind `APFM` counted, on a bench
+  193 with software 1050: [firmware-format.md](firmware-format.md), "A
+  program behind a module"); the emulator called them until that was
+  known, and the software runs the same without.  The 192's first OS
   (V220) does this for the other modules itself; the same routine is
   still in the 193's OS but nothing calls it (V222, the later 192
   software, already works the new way).  The order matters: the application's
@@ -640,6 +651,65 @@ einlegen"), or says that the disc in the drive is not the right one; the
 function keys work regardless.  `printf` is at
 0x80688afe in V5741040, 0x80688146 in VB481000 and 0x8067b886 in
 V57510AA.
+
+### Services a module can use (V575, OS V57510AA)
+
+Found for rnse-sdbridge's `aastock` (a program behind `APFM`,
+[firmware-format.md](firmware-format.md)), in the emulator, 2026-11-23;
+the addresses are this build's.
+
+* `APFM` calls itself REX and is the template: its stage 1 claims RAM
+  from the boot ROM's pool (TRAPA #62, services 4 and 5; the pool stands
+  at 0x0ca57004 when it is called, after the application's own claim),
+  its stage 2 describes a task to the OS, and it reaches the OS through
+  TRAPA #32 (a service number in r2, 0 to 47), #42 and #49 (r0 from
+  0x101: by their order the uITRON 3 calls, not verified one by one).
+* **A task:** TRAPA #32 with r2 = 30 and r4 at {id (16 bits), entry,
+  priority (16 bits), stack, stack size, 0, 63 and 2 (16 bits each)},
+  at stage 2; the task starts with the stock software's.  Ids 0x5d and
+  0x5e were free.  **A delay:** r2 = 10, r4 = milliseconds.  (The stubs
+  in `APFM` refuse with 0xa45 when interrupts are masked.)
+* **The stock `printf`** (0x8067b886) takes its format and arguments on
+  the stack.
+* **Sectors of a card:** `0x80653598(drive, sector, buffer, count)`,
+  0 for done; drive 0 is `sd2`.  It is what the file system reads
+  through; a buffer not aligned to 32 bytes goes through one of its
+  own (0x8eae93a0).  Under it `0x8067d108(drive, buffer, ..., sector)`.
+* **The SD driver's lock:** its core (`0x8067d164`) takes a semaphore
+  around every operation, `0x80653b44(number, 5000)` (0 when it has
+  it), the number 16 bits at 0x8ead1118 + 0x2ae, and gives it back with
+  `0x80653b10(number)`; inside it sets the slot (`0x80682190(drive)`).
+  A program that takes the same semaphore can use the host for a card
+  of its own in between, if it puts the host's registers back
+  (rnse-sdbridge's `aastock/shim.c`).
+* **Card detect:** the driver starts nothing in a slot whose +0x1c has
+  bit 5 set.  On a bench 193 that is what a slot with nothing in it
+  reads, also with a device wired to its contacts, and the stock
+  software then sent the slot no clock at all; `Sdhi::undetected` and
+  `--sd-undetected` are that.
+* **Not working here:** the emulated stock software does not get a card
+  in the second slot (select 1) started.  Its first command there
+  (`0x806864a2`, CMD0 through `0x8068635c`) comes back with -0xa3 and
+  it tries again for ever, though the model answers the command.  Not
+  looked into.
+* **Keys:** the faceplate driver's table of messages has its routines
+  for a report of the keys (0x805fb0cc, the word at 0x8054ea10) and of
+  the knobs (0x805fb148, at 0x8054ea14).  The first compares the six
+  bytes with those kept at 0x8e9f1269 (0x805fb028), tells of keys gone
+  down in the first byte that differs (0x805fb68e), keeps the report
+  and sends it to the user interface's task; `0x805fb5cc(buffer)` hands
+  the kept bytes and the knobs' counts (0x8e9f126f, 0x8e9f1270) to who
+  asks, ten times a second (0x8066e398 among them, which keeps its own
+  copy at 0x8eacdca8).  A key hidden at only one of these places still
+  reaches the interface.
+* **The tick:** handler 0x804cc3e4 in the table at 0x8e8d0400 (slot
+  0x400 >> 5), in place once the OS runs (read on a bench unit with
+  software 1050 too, by a task).
+* **Planes:** the OS sets every plane's registers when it starts the
+  display, and writes the priority register (+0x18) when its screens
+  change: 0x7ed43a10 during its start, 0xfed43a18 with its interface
+  up.  Planes 4 and 5 are never in it.  Plane 6's size and position
+  change with the screen (a window inside the frame on the radio's).
 
 ## SD cards
 

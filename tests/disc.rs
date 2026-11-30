@@ -296,6 +296,101 @@ fn loader_installs_the_firmware_193() {
     }
 }
 
+/// A program behind the module APFM of a 193's software (`rnse staged`,
+/// docs/firmware-format.md): the disc's own loader installs the longer
+/// module from a container that has moved on the disc, the software
+/// started from that flash calls the program at the first two stages
+/// of its start (the third is not called on a 193), and then runs as it
+/// does without it.
+#[test]
+fn program_behind_apfm_is_installed_and_called() {
+    let Some(image) = disc() else { return };
+    let variants = fw::load_variants(&image).unwrap();
+    for v in variants.iter().filter(|v| rnse::board::Model::for_variant(&v.name) == Some(rnse::board::Model::Rnse193)) {
+        let (Some(stock), Some(os)) = (v.module("APFM"), v.module("OSM")) else { continue };
+        let Some(printf) = Machine::known_printf(&os.version) else { continue };
+        let (load, at) = fw::staged_place(&stock.data).unwrap();
+        let base = load + at as u32;
+        // The mark, the address, a function for each stage, no patches, and code
+        // that hands its text to the software's printf on the stack:
+        //   stage1: mova text1, r0; bra say; mov r0, r4     (and so on)
+        //   say:    sts.l pr, @-r15; mov.l r4, @-r15; mov.l printf, r1
+        //           jsr @r1; nop; add #4, r15; lds.l @r15+, pr; rts; mov #0, r0
+        let mut program = b"RNST".to_vec();
+        for word in [base, base + 0x18, base + 0x1e, base + 0x24, 0] {
+            program.extend_from_slice(&word.to_be_bytes());
+        }
+        program.extend_from_slice(&[0xc7, 0x09, 0xa0, 0x05, 0x64, 0x03, 0xc7, 0x0e, 0xa0, 0x02, 0x64, 0x03, 0xc7, 0x12, 0x64, 0x03]);
+        program.extend_from_slice(&[0x4f, 0x22, 0x2f, 0x46, 0xd1, 0x03, 0x41, 0x0b, 0x00, 0x09, 0x7f, 0x04, 0x4f, 0x26, 0x00, 0x0b, 0xe0, 0x00, 0x00, 0x09]);
+        program.extend_from_slice(&printf.to_be_bytes());
+        for stage in 1..=3 {
+            program.extend_from_slice(format!("behind APFM: stage {}\n\0\0\x09", stage).as_bytes());
+        }
+        let new = match fw::staged_disc(&image, &v.name, &program) {
+            Ok(new) => new,
+            // Only a container's last variant has room behind it.
+            Err(e) if e.to_string().contains("not the last") => continue,
+            Err(e) => panic!("{}: {}", v.name, e),
+        };
+        let variants = fw::load_variants(&new).unwrap();
+        let nv = variants.iter().find(|n| n.name == v.name).unwrap();
+        let module = nv.module("APFM").unwrap();
+        assert!(module.checksum_ok() && module.size as usize > at + program.len(), "{}: the new APFM", v.name);
+        for other in &v.modules {
+            assert!(other.name == "APFM" || nv.module(&other.name).unwrap().data == other.data, "{}: {} changed", v.name, other.name);
+        }
+
+        // The disc's own loader takes it.
+        let ldm = nv.module("LDM").unwrap();
+        let mut m = Machine::for_model(rnse::board::Model::Rnse193);
+        m.echo_console = false;
+        m.install_boot_stub(&v.name);
+        m.atapi().load(new.clone());
+        m.start_loader(ldm, [0; 3]);
+        m.hook_printf(Machine::known_printf(&ldm.version).expect("printf address of this loader"));
+        assert_eq!(m.run(120_000 * m.cycles_per_ms()), Stop::Fault, "{}: the loader ends with a watchdog reset", v.name);
+        let text = String::from_utf8_lossy(&m.console).into_owned();
+        assert!(m.reset_requested && text.contains("[FINISH]"), "{} loader log:\n{}", v.name, text);
+        let a = module.phys_addr() as usize;
+        assert_eq!(&m.board.flash[a..a + module.size as usize], &module.data[..module.size as usize], "{}: APFM as written by the loader", v.name);
+
+        // The software from that flash, and from the stock disc's.
+        let run = |flash: Option<Vec<u8>>, v: &fw::Variant, image: &[u8]| {
+            let index = fw::IndexInfo::from_disc(image, &v.name).unwrap();
+            let mut m = Machine::for_model(rnse::board::Model::Rnse193);
+            m.echo_console = false;
+            m.install_boot_stub(&v.name);
+            match flash {
+                Some(flash) => m.board.flash = flash,
+                None => m.install(v, &index),
+            }
+            m.set_ignition(true);
+            m.start_os(v).unwrap();
+            m.hook_printf(printf);
+            let ms = m.cycles_per_ms();
+            assert_eq!(m.run(30_000 * ms), Stop::Budget, "{}: {:?}", v.name, m.cpu.fault);
+            m
+        };
+        let mut with = run(Some(m.board.flash.clone()), nv, &new);
+        let text = String::from_utf8_lossy(&with.console).into_owned();
+        // The first two stages, once each; the third is not called on a
+        // 193 (a bench unit counted, 2026-11-28: Machine::start_os).
+        let at: Vec<_> = (1..=3).map(|n| text.find(&format!("behind APFM: stage {}", n))).collect();
+        assert!(at[0].is_some() && at[0] < at[1] && at[2].is_none(), "{}: the stages in the log: {:?}", v.name, at);
+        assert_eq!(text.matches("behind APFM").count(), 2, "{}: each stage once", v.name);
+        let mut without = run(None, v, &image);
+        assert_eq!(with.render().2, without.render().2, "{}: the screen with the program and without", v.name);
+        for m in [&mut with, &mut without] {
+            assert!(m.panel_key("SETUP", true));
+            m.run(200 * m.cycles_per_ms());
+            assert!(m.panel_key("SETUP", false));
+            m.run(4_000 * m.cycles_per_ms());
+        }
+        assert_ne!(with.render().2, run(None, v, &image).render().2, "{}: SETUP changed nothing", v.name);
+        assert_eq!(with.render().2, without.render().2, "{}: the set-up screen with the program and without", v.name);
+    }
+}
+
 /// The 193's OS, started the way its boot ROM does it (every module's
 /// entry points, stage by stage), must get its tick going and keep
 /// running.

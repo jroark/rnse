@@ -827,7 +827,8 @@ impl Navi {
             }
             let ratios = alpha_plane(&p).map(|n| self.plane(n));
             // Pixel format: 0 = 8 bits through a palette, 1 = RGB565,
-            // 2 = ARGB1555 (the A bit is not interpreted here).
+            // 2 = ARGB1555 (the A bit is not interpreted here), 3 =
+            // YCbCr 4:2:2.
             let format = p.mode & 3;
             let palette = 0x1000 * (1 + (p.mode >> 8 & 3));
             if format == 0 {
@@ -854,10 +855,26 @@ impl Navi {
                         continue;
                     }
                     let (mx, my) = (p.src_x + px, p.src_y + py);
-                    let rgb = if format != 0 {
+                    let rgb = if format == 3 {
+                        // YCbCr, two pixels in a 32-bit word: Cb Y0 Cr Y1
+                        // (mode 0x04004003; rnse-sdbridge's viewer on
+                        // plane 2 of a 193 in a car, whose colours came
+                        // right so).  No transparent colour here.
+                        let a = (p.addr & 0x1fff_ffff) + (my * p.stride + (mx & !1)) * 2;
+                        let (cb, cr) = (mem(a) as i32 - 128, mem(a + 2) as i32 - 128);
+                        let y = (mem(a + 1 + 2 * (mx & 1)) as i32 - 16) * 298;
+                        let c = |v: i32| ((v + 128) >> 8).clamp(0, 255) as u8;
+                        [c(y + 409 * cr), c(y - 100 * cb - 208 * cr), c(y + 516 * cb)]
+                    } else if format != 0 {
                         let a = (p.addr & 0x1fff_ffff) + (my * p.stride + mx) * 2;
                         let v = (mem(a) as u32) << 8 | mem(a + 1) as u32;
-                        if keyed && v == p.transparent & 0xffff {
+                        // ARGB 1555: the A bit does not count, in the
+                        // pixel or in the colour.  (A bench 193 showed
+                        // the planes behind through the black, 0x0000,
+                        // of a plane whose transparent colour was
+                        // 0x8000: 2026-11-29.)
+                        let bits = if format == 2 { 0x7fff } else { 0xffff };
+                        if keyed && v & bits == p.transparent & bits {
                             continue;
                         }
                         if format == 2 {

@@ -71,6 +71,12 @@ impl Card {
         match &self.storage { Storage::Bytes(image) => Some(image), Storage::File(_) => None }
     }
 
+    /// The same to change: what a card that makes its sectors up as they
+    /// are read (rnse-sdbridge's bridge) would say next.
+    pub fn image_mut(&mut self) -> Option<&mut [u8]> {
+        match &mut self.storage { Storage::Bytes(image) => Some(image), Storage::File(_) => None }
+    }
+
     fn write(&mut self, sector: u32, data: &[u8]) -> io::Result<()> {
         let offset = u64::from(sector) * 512;
         match &mut self.storage {
@@ -119,6 +125,13 @@ impl Card {
 
 pub struct Sdhi {
     pub cards: [Option<Card>; 2],
+    /// A slot whose card-detect switch is open although something
+    /// answers on its lines: a device wired to the back of the slot with
+    /// no card in it (rnse-sdbridge's bridge on a bench 193, 2026-11-23:
+    /// +0x1c read 0x0720 for both slots, the stock software sent the
+    /// slot no clock at all, and the kit's driver, which does not look,
+    /// reached the bridge).
+    pub undetected: [bool; 2],
     regs: [u16; 128],
     fifo: VecDeque<u8>,
     pub commands: Vec<(u8, u32)>,
@@ -146,7 +159,7 @@ const SWITCH_MICROS: u64 = 15_000;
 
 impl Default for Sdhi {
     fn default() -> Self {
-        let mut host = Self { cards: [None, None], regs: [0; 128], fifo: VecDeque::new(),
+        let mut host = Self { cards: [None, None], undetected: [false; 2], regs: [0; 128], fifo: VecDeque::new(),
             commands: Vec::new(), bytes_read: 0, trace: false, micros: 0,
             switching: None, bytes_written: 0, write_sector: 0, write_blocks: 0, write_block: Vec::new() };
         host.reset();
@@ -191,7 +204,7 @@ impl Sdhi {
             0x1c => {
                 // Card present; bit 7 set when it may be written.
                 let writable = self.cards[self.slot()].as_ref().is_some_and(Card::writable);
-                (self.regs[0x1c / 2] & !0xa0) | if self.present(self.slot()) { 0 } else { 0x20 }
+                (self.regs[0x1c / 2] & !0xa0) | if self.present(self.slot()) && !self.undetected[self.slot()] { 0 } else { 0x20 }
                     | if writable { 0x80 } else { 0 }
             }
             0x1e => self.regs[0x1e / 2] | 0x2000, // command bus idle

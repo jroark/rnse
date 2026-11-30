@@ -174,3 +174,83 @@ a loader from a disc on its own.  That it does so is how every update
 must work, but the boot ROM is not on any disc and what exactly it
 needs to see has not been observed (see boot-rom.md).  None of this
 has been tried on a unit.
+
+## A program behind a module
+
+`rnse staged disc.iso V575 program.bin out.iso` writes a copy of a
+193's disc on which the module `APFM` is longer: the stock module as it
+is, and behind it a program of one's own that the stock software calls
+at the stages of its start (`fw::staged_module`).  It
+rests on three things, first seen with the North American disc (V575,
+software 0320) in the emulator, and since then on a bench unit (below):
+
+* **`APFM`'s entry points walk lists.**  Each of the three loads the
+  address of a list of functions into r14 with its fifth instruction
+  and calls them in turn up to a zero (stage 1: one function; stage 2:
+  three; stage 3: none).  The new module has three lists of its own
+  behind the program, the stock functions and then the program's, and
+  the three addresses in the code point at them.  Nothing else of the
+  stock code changes.  The boot ROM calls every module's entry points
+  ([boot-rom.md](boot-rom.md), "Starting the OS"), so the program runs
+  without a change to the OS or the application.
+* **There is room in flash.**  `APFM` is 0x52ec bytes at 0xb00000 and
+  the next module (`FONT`) begins at 0xe49000; the loader erases
+  0x400000-0xffffff and writes nothing else there from this disc.  The
+  program lies at the module's size rounded up to 4 KiB (0x80b06000)
+  and executes in place.
+* **The loader takes a module of another length**, and from another
+  place in the container.  The module's record in `LOADING.KWI` has its
+  offset and length, and the variant's block its count of sectors;
+  `fw::replace_module_any_length` puts the new module behind the last
+  variant's data and changes those, leaving every other module where it
+  was.  The container no longer fits between its neighbours on the
+  disc, so the copy has it at the end of the image, with the directory
+  record and the volume's size changed to match (the old one stays,
+  named by nothing).  The loader wrote `ADDR=b00000 SIZE=60a0` for a
+  program of 0x9c bytes, the software started from that flash called it
+  at stages 1 and 2, and its screens were the stock software's,
+  pixel for pixel (`tests/disc.rs`,
+  `program_behind_apfm_is_installed_and_called`).
+
+The program starts with `"RNST"`, the address it is linked for, the
+addresses of its functions for the three stages (zero for none), and a
+count of patches with three words each: an address in another module
+of the variant, the long word expected there and the one to put
+(`fw::staged_patches`).  That is for the addresses of routines in the
+stock code's literal pools: a program puts a routine of its own in the
+place of one of the stock software's and calls that one itself.  A word
+that is not as expected stops the packing, so a program made for one
+build is not packed with another.
+The stock software's `printf` takes its format and
+arguments on the stack, as everything built with its compiler does.
+
+**On a unit** (a bench 193, V575 software 1050 from the disc of index
+0230, 2026-11-28; the programs are rnse-sdbridge's `aastock/diag.c`):
+
+* The loader of that disc takes the longer module, the boot ROM starts
+  the software from that flash, and the software runs as before: a
+  program whose three functions only return ran beside it unnoticed.
+  A disc left in the drive at its own index is not taken again.
+* **Stage 1 is called, and is too early to claim RAM.**  A claim of
+  the boot ROM's pool 0 made there (services 4 and 5, where the pool
+  stood as the emulator has it) did not hold: the operating system's
+  own pool header was in that RAM afterwards.  What undoes it is not
+  known.
+* **Stage 2 is where a program claims RAM and describes tasks**, as
+  the stock modules do.  The program's function runs behind `APFM`'s
+  own; the pool stood at 0x0caf0fe8 then, as in the emulator.  A task
+  described there (the OS's service 30) was started with the OS's own.
+* **Stage 3 is not called.**  The program counted the calls of its
+  function in the third entry's list: none.  What a program would do
+  there (the tick handler's slot, for one) it does from its task once
+  the software runs: the table of handlers was at 0x8e8d0400 with the
+  tick handler 0x804cc3e4 in it, as in the emulator.
+
+The emulator's stand-in for the boot ROM follows the last three
+(`Machine::start_os`): a 193's other modules get no third call, and
+pool 0 is put back to where it stood before `APFM`'s first entry when
+the second entries begin.
+
+Not established: the container's first 0x14 bytes are not decoded
+(V5740002 takes the longer file).  It is an installation in flash: see
+the rules on flashing in `CLAUDE.md`.
