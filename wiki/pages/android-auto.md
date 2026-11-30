@@ -1,6 +1,6 @@
 title: Android Auto
 order: 77
-summary: A phone's Android Auto on an RNS-E's own display, decoded by its own processor and driven by its own knob, through a small board in an SD slot: on the 192 since 18 November, on the 193 since 21 November, since 23 November over Wi-Fi from a single ESP32-S3, and since 29 November inside the 193's own software, which goes on running beside it.
+summary: A phone's Android Auto on an RNS-E's own display, decoded by its own processor and driven by its own knob, through a small board in an SD slot: on the 192 since 18 November, on the 193 since 21 November, since 23 November over Wi-Fi from a single board, since 28 November started over Bluetooth without touching the phone, and since 29 November inside the 193's own software, which goes on running beside it.
 ---
 **A 192 can be an Android Auto head unit.** On 18 November a phone's Google Maps ran
 on the bench unit's own display at 10 to 13 pictures a second, decoded by the unit's
@@ -10,7 +10,11 @@ the unit's own sound. On 21 November it ran on a **193** too, full screen at the
 phone's own 30 pictures a second ([on the 193](#on-the-193)). On 23 November a single
 **ESP32-S3** took the place of the bridge and of the phone's cable: the phone reaches
 it over Wi-Fi, and it is itself the SD card the unit reads
-([the whole bridge on an ESP32-S3](#the-whole-bridge-on-an-esp32-s3)). And on 29
+([the whole bridge on an ESP32-S3](#the-whole-bridge-on-an-esp32-s3)). On 28 November
+a board with the Raspberry Pi Pico W's radio did the same and also **started Android
+Auto over Bluetooth**, as a car does, with nothing to set on the phone
+([the whole bridge on a Pico W board](#the-whole-bridge-on-a-pico-w-board)): of the
+bridges here it is the one to build. And on 29
 November Android Auto ran **inside the 193's own software**: no disc to start it,
 the radio, the keys and the display's motor all still the unit's own, and Android
 Auto one more screen to switch to
@@ -71,6 +75,34 @@ position carries over from one answer to the next, the response interrupt fires 
 on a rising flag, and a read stopped early leaves a stray word behind that spoils the
 next one. Each was found on the unit, then modelled in the emulator, which now
 reproduces the unit's screens.
+
+## Three bridges
+
+The bridge is the one part that has to be built. Three have run, each a single
+board between the phone and the unit's SD slot; they differ in how the phone
+reaches them and in how Android Auto gets started.
+
+| | Raspberry Pi Pico | ESP32-S3 | Pico W board |
+|---|---|---|---|
+| The board | an RP2040 board | an ESP32-S3 development board (16 MB flash, 8 MB PSRAM) | an RP2350 with the Pico W's radio (a Waveshare RP2350B-Plus-W) |
+| The phone reaches it | by a USB cable: the board is the phone's USB host | over Wi-Fi: the board is an access point | over Wi-Fi: the board is an access point |
+| Android Auto starts | when the phone is plugged in | by hand, from a developer setting on the phone ("head unit server") | by itself over Bluetooth, once the phone has been paired |
+| The SD card side | programmable I/O, on the unit's clock | a camera interface, two SPI controllers and a core of its own | programmable I/O, the Pico's own code |
+| Reaches the slot by | a card extension's ribbon, three resistors | wires soldered to the slot's contacts inside the unit | the Pico's three lines and resistors |
+| Has run on | a 192 (10 to 13 pictures a second) and a 193 (30) | a 193 (25 to 30, with sound) | a 193 (25 to 30, with sound), also [inside the stock software](#beside-the-stock-software) |
+| Where it falls short | a cable to the phone, and 5 V for it | the start by hand; no classic Bluetooth to do better | its radio chip stops answering now and then and the board starts again: half a minute without a picture |
+| More | [A bridge on a Raspberry Pi Pico](#a-bridge-on-a-raspberry-pi-pico), [Building one](#building-one) | [The whole bridge on an ESP32-S3](#the-whole-bridge-on-an-esp32-s3) | [The whole bridge on a Pico W board](#the-whole-bridge-on-a-pico-w-board) |
+
+- **The Pico** is the one that has run longest and on both units, and the only one
+  tried on a 192. It needs the phone on a cable.
+- **The ESP32-S3** was the first without a cable. It cannot ring the phone over
+  Bluetooth, so somebody has to start Android Auto on the phone each time.
+- **The Pico W board** is the one to build for a car: no cable, nothing to do on the
+  phone after pairing, and the card side is the Pico's. Its open fault is the radio
+  chip, described in its section.
+
+All three use the same viewer on the unit and the same card format, and each needs a
+head unit certificate of its own, which is not supplied.
 
 ## A bridge on a Raspberry Pi Pico
 
@@ -341,6 +373,85 @@ Not done yet:
   the picture looks compressed; why the phone chooses so low a rate is not known yet.
 - **Power and a home for the board** in the car.
 
+## The whole bridge on a Pico W board
+
+The ESP32-S3 has one gap: it cannot start wireless Android Auto the way a car does,
+because that start runs over classic Bluetooth, which it does not have. A board with
+the **Raspberry Pi Pico W's radio** has it. Since 28 November one such board is the
+whole bridge: the SD card in the unit's slot, the phone's Wi-Fi access point, and
+the Bluetooth start. **Of the bridges on this page it is the one to build**: a
+single small board, the phone connects by itself once it has been paired, and the
+card side is the Pico bridge's own, unchanged.
+
+The board used is a Waveshare RP2350B-Plus-W: an RP2350B (two cores, 520 KB of
+memory, three blocks of programmable I/O) with the Raspberry Pi radio module, a
+CYW43439 (2.4 GHz Wi-Fi and Bluetooth, classic included). A Raspberry Pi Pico 2 W
+has the same two chips and has not been tried.
+
+**How the phone finds it.** This is what wireless Android Auto adapters do:
+
+1. The board shows up over Bluetooth as a car-audio device, and is paired once,
+   with no PIN.
+2. Every 20 seconds, until a phone is connected, the board calls the paired phone
+   as a headset. That makes the phone look for the head unit's Android Auto service.
+3. Over that Bluetooth channel the board tells the phone where to go: its own Wi-Fi
+   network, the key, an address and a port.
+4. The phone joins the network and connects, and the board starts the Android Auto
+   session as the head unit. From there it is the same session as with the other
+   bridges.
+
+Bluetooth is only the doorbell: the picture and the sound travel over Wi-Fi.
+
+**Two cores, two jobs.** One core is the SD card and nothing else, with no
+interrupts, answering the unit's commands through the same state machines as the
+Pico bridge. The other runs Wi-Fi, Bluetooth, the encryption and the session.
+
+**Wiring** is the Pico bridge's, on the same pins:
+
+| SD card contact | Signal | Board pin |
+|---|---|---|
+| 5 | CLK | GP2, through 100 Ω |
+| 2 | CMD | GP3, through 100 Ω |
+| 7 | DAT0 | GP4, through 100 Ω |
+| 3, 6 | ground | GND |
+| 4 | VDD | not connected while the board is powered from USB |
+
+So far the board has been powered from its own USB socket. What the slot's 3.3 V can
+give has not been measured, and the radio's transmit peaks are a few hundred
+milliamps.
+
+**What it did.** On a desk, with a phone and no unit: 22 to 30 pictures a second.
+In the bench 193's slot: the picture, the phone's sound, and the unit's keys and
+knob driving the phone, first with the viewer started from a disc and on 29 November
+with Android Auto [inside the stock software](#beside-the-stock-software), at 25 to
+30 pictures a second. The sound travels compressed (ADPCM, a quarter of the size)
+when the viewer asks for it, which leaves more of the link for the picture.
+
+**When the unit sleeps.** A unit with the key out stops reading the card. The board
+then keeps the phone's session going by itself, throwing the pictures away, and
+when the unit reads again it asks the phone for a fresh picture: Android Auto came
+back by itself after three and a half minutes asleep, the phone not touched. The
+board also asks the phone to pause what it plays while the unit is away, and to
+play again when it is back; that part has not yet been seen to work.
+
+Not done, and what is not yet right:
+
+- **The radio chip stops answering.** Every few minutes to every twenty, in the
+  unit's slot, one frame from the Wi-Fi chip arrives wrong and nothing comes after
+  it. The board notices, starts itself again, and the phone is back in about half a
+  minute: the picture freezes and the music stops for that long. The cause is not
+  found. The chip carries Bluetooth and Wi-Fi over one bus; as this is written the
+  board switches Bluetooth off once a session runs, to see whether the faults stop.
+  The phone keeps its session without it.
+- **2.4 GHz only.** The phones tried were content with it; some may want 5 GHz.
+- **Power from the slot, and a place for the board** in the car.
+- **A 192**, which knows a card by the slot's switch.
+
+The firmware is the `picow/` directory of
+[rnse-sdbridge](https://github.com/jroark/rnse-sdbridge), built with the Raspberry
+Pi pico-sdk and copied onto the board as a UF2 file. Like the other bridges it needs
+a head unit certificate of its own, which is not supplied.
+
 ## Beside the stock software
 
 Everything above starts Android Auto as a program of its own, from a disc or a card,
@@ -417,11 +528,10 @@ Not done, and what is not yet right:
   run yet.
 - **The steering wheel's keys** work in the emulator; no car has sent them yet.
 - **The sound runs dry now and then**, mostly as a session starts.
-- **The bridge's Wi-Fi.** The bridge in these runs was a single RP2350 board with
-  Wi-Fi and Bluetooth, which starts wireless Android Auto without touching the
-  phone. Its Wi-Fi chip stops answering every few minutes to every twenty, and the
-  board starts itself again: the picture freezes and is back in half a minute. The
-  cause is not found.
+- **The bridge's Wi-Fi.** The bridge in these runs was
+  [the Pico W board](#the-whole-bridge-on-a-pico-w-board), whose radio chip stops
+  answering every few minutes to every twenty: the picture freezes and is back in
+  half a minute. The cause is not found.
 - **It has not been in a car.**
 
 The program is the `aastock/` directory of
