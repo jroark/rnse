@@ -609,6 +609,15 @@ fn hex(b: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    // ── helpers ──────────────────────────────────────────────────────────
+
+    /// Bring a fresh Panel online instantly.
+    fn online() -> Panel {
+        let mut p = Panel::new();
+        p.receive(&[ACK], 0);
+        p
+    }
+
     #[test]
     fn frames() {
         assert_eq!(frame(CMD_STARTED, &[]), [0x0f, 0x02, 0x11]);
@@ -747,5 +756,249 @@ mod tests {
         assert_eq!(p.receive(&frame(0x04, &[1, 2]), 10), frame(ERROR, &[NAK_ADDRESS]));
         assert_eq!(p.receive(&frame(CMD_LAMPS, &[1, 2, 3, 4, 5, 6]), 20), frame(ERROR, &[NAK_LENGTH]));
         assert_eq!(p.receive(&[0x07, 0x06, 0, 0, 0, 0, 0xff], 30), frame(ERROR, &[NAK_CHECKSUM]));
+    }
+
+    // ── Dimmer::from_payload ──────────────────────────────────────────────
+
+    #[test]
+    fn dimmer_payload_channel_layout() {
+        // Payload order: A_off, B'_on, C_off, A'_on, B_off, C'_on (u16 BE each).
+        // Channels A' (a_on) and B' (b_on) drive display brightness.
+        let payload: &[u8] = &[
+            0x00, 0x01, // A_off
+            0x09, 0xb0, // B_on  (b_on = 0x09B0)
+            0x30, 0x70, // C_off
+            0x15, 0x8e, // A_on  (a_on = 0x158E)
+            0x00, 0x02, // B_off
+            0x30, 0x70, // C_on  (c_on = 0x3070)
+        ];
+        let d = Dimmer::from_payload(payload).expect("valid payload");
+        assert_eq!(d.a_off, 0x0001);
+        assert_eq!(d.b_on,  0x09b0);
+        assert_eq!(d.c_off, 0x3070);
+        assert_eq!(d.a_on,  0x158e);
+        assert_eq!(d.b_off, 0x0002);
+        assert_eq!(d.c_on,  0x3070);
+        assert!(d.display_lit(), "a_on > 0 → display lit");
+    }
+
+    #[test]
+    fn dimmer_from_payload_rejects_wrong_length() {
+        assert!(Dimmer::from_payload(&[0u8; 11]).is_none(), "too short");
+        assert!(Dimmer::from_payload(&[0u8; 13]).is_none(), "too long");
+        assert!(Dimmer::from_payload(&[]).is_none());
+    }
+
+    #[test]
+    fn dimmer_display_lit_uses_a_on_and_b_on() {
+        let dark = Dimmer { a_on: 0, b_on: 0, ..Dimmer::default() };
+        assert!(!dark.display_lit());
+        assert!(Dimmer { a_on: 1, b_on: 0, ..dark }.display_lit(), "a_on alone");
+        assert!(Dimmer { a_on: 0, b_on: 1, ..dark }.display_lit(), "b_on alone");
+    }
+
+    // ── active_lamps channel gating ───────────────────────────────────────
+
+    #[test]
+    fn active_lamps_requires_matching_dimmer_channel() {
+        let mut p = online();
+        // Turn on every lamp including flash.
+        p.receive(&frame(CMD_LAMPS, &[0xff, 0xff, 0xff, 0xff]), 10);
+        // With all dimmer on-times at zero only the SD/eject lamps (no dimmer)
+        // should be active.
+        assert_eq!(p.active_lamps() & (LAMP_NE | LAMP_NW | LAMP_SE | LAMP_SW), 0,
+            "softkeys need dimmer B non-zero");
+        assert_eq!(p.active_lamps() & (LAMP_BACKLIGHT | LAMP_SCROLL_DIAL | LAMP_VOLUME_DIAL), 0,
+            "backlight / dials need dimmer C non-zero");
+        // Now set b_on (channel B, softkeys).
+        p.dimmer.b_on = 1;
+        assert_ne!(p.active_lamps() & (LAMP_NE | LAMP_NW | LAMP_SE | LAMP_SW), 0,
+            "softkeys lit once B non-zero");
+        // And c_on (channel C, backlight/dials).
+        p.dimmer.c_on = 1;
+        assert_ne!(p.active_lamps() & LAMP_BACKLIGHT, 0, "backlight lit once C non-zero");
+    }
+
+    #[test]
+    fn active_lamps_includes_flashing_lamps() {
+        let mut p = online();
+        // FLASH mask in bytes [0,1], ON mask in bytes [2,3].
+        p.receive(&frame(CMD_LAMPS, &[0x00, LAMP_NE as u8, 0x00, 0x00]), 10);
+        p.dimmer.b_on = 0x09b0; // channel B active
+        // LAMP_NE is flashing, not in ON mask → still counted by active_lamps.
+        assert_ne!(p.active_lamps() & LAMP_NE, 0, "flashing lamp counts as active");
+    }
+
+    // ── resync command ────────────────────────────────────────────────────
+
+    #[test]
+    fn resync_clears_pending() {
+        let mut p = online();
+        p.key(14, true);
+        let f = p.poll(10).unwrap(); // SETUP key frame is now pending
+        assert!(p.pending.is_some());
+        // Unit sends 0x00 (resync): `00 03 2E 31`
+        let resync = frame(CMD_RESYNC, &[0x2e]);
+        assert_eq!(p.receive(&resync, 20), [ACK]);
+        assert!(p.pending.is_none(), "resync must clear pending");
+        // from_unit slot 0 is updated.
+        assert_eq!(p.from_unit[0].as_deref(), Some(&[0x2eu8][..]));
+        drop(f);
+    }
+
+    // ── NAK_CHECKSUM retry ────────────────────────────────────────────────
+
+    #[test]
+    fn checksum_nak_retries_immediately_other_naks_give_up() {
+        let mut p = online();
+        p.key(14, true);
+        let f = p.poll(10).unwrap(); // attempt 1 at t=10, KEYS retry interval = 59 ms
+
+        // NAK_CHECKSUM: sets sent = now_ms.saturating_sub(retry_ms).
+        // At t=20: sent = max(0, 20-59) = 0.  poll is ready once now_ms >= 0+59 = 59.
+        p.receive(&frame(ERROR, &[NAK_CHECKSUM]), 20);
+        assert!(p.pending.is_some(), "still pending after checksum NAK");
+        assert_eq!(p.poll(58), None, "not yet at t=58");
+        let retry = p.poll(59);
+        assert_eq!(retry, Some(f.clone()), "frame retransmitted at t=59 after checksum NAK");
+
+        // A NAK_ADDRESS clears pending immediately regardless of timing.
+        p.receive(&frame(ERROR, &[NAK_ADDRESS]), 70);
+        assert!(p.pending.is_none(), "address NAK clears pending");
+        drop(f);
+    }
+
+    // ── resets counter ────────────────────────────────────────────────────
+
+    #[test]
+    fn reset_counter_only_increments_when_online() {
+        // Reset before ever coming online: resets stays 0.
+        let mut p = Panel::new();
+        p.set_reset(true, 10);
+        p.set_reset(false, 20);
+        assert_eq!(p.resets, 0, "pre-online reset does not increment counter");
+
+        // Come online, then reset: counter becomes 1.
+        p.receive(&[ACK], 70 + START_MS);
+        p.set_reset(true, 200);
+        assert_eq!(p.resets, 1);
+        p.set_reset(false, 210);
+        // A second post-online reset: counter becomes 2.
+        p.receive(&[ACK], 210 + START_MS);
+        p.set_reset(true, 400);
+        assert_eq!(p.resets, 2);
+    }
+
+    // ── in-reset silence ──────────────────────────────────────────────────
+
+    #[test]
+    fn in_reset_poll_and_receive_are_silent() {
+        let mut p = Panel::new();
+        p.set_reset(true, 0);
+        // poll must return None regardless of time.
+        assert_eq!(p.poll(1_000_000), None);
+        // receive must return nothing and not change state.
+        let r = p.receive(&[ACK], 1_000_000);
+        assert!(r.is_empty());
+        assert!(!p.online);
+    }
+
+    // ── knob ignored when not online ──────────────────────────────────────
+
+    #[test]
+    fn knob_during_announce_is_dropped() {
+        // Panel starts in Announcing state; knob calls must be dropped.
+        let mut p = Panel::new();
+        p.knob(KNOB_VOLUME, 5);
+        p.knob(KNOB_SELECT, -3);
+        // Bring online; no rotary frame should be queued.
+        p.receive(&[ACK], START_MS);
+        assert_eq!(p.poll(START_MS + 1), None, "no queued rotary after online");
+    }
+
+    // ── knob coalescing saturation ────────────────────────────────────────
+
+    #[test]
+    fn knob_coalescing_clamps_at_0x7f() {
+        let mut p = online();
+        // 200 CW detents on the select knob: should clamp count to 0x7f.
+        p.knob(KNOB_SELECT, 200);
+        let f = p.poll(10).unwrap();
+        // Frame: CMD_ROTARY d[0]=0 d[1]=0 d[2]=count d[3]=0
+        assert_eq!(f[4], 0x7f, "count clamped at 0x7f");
+        assert_eq!(f[4] & 0x80, 0, "CW: bit 7 clear");
+    }
+
+    // ── bad frame length byte < 2 ─────────────────────────────────────────
+
+    #[test]
+    fn bad_frame_length_below_2_sends_length_nak() {
+        let mut p = online();
+        // A raw byte stream where L=1 (< 2 minimum).
+        let bad = vec![CMD_LAMPS, 0x01, CMD_LAMPS.wrapping_add(0x01)];
+        let resp = p.receive(&bad, 10);
+        assert_eq!(resp, frame(ERROR, &[NAK_LENGTH]),
+            "frame with L < 2 must NAK with NAK_LENGTH");
+    }
+
+    // ── key_bit lookup ────────────────────────────────────────────────────
+
+    #[test]
+    fn key_bit_returns_correct_bits_for_all_named_keys() {
+        // Spot-check a selection covering each key byte.
+        assert_eq!(key_bit("INFO"),     Some(1));
+        assert_eq!(key_bit("NAV"),      Some(2));
+        assert_eq!(key_bit("TEL"),      Some(3));
+        assert_eq!(key_bit("NAME"),     Some(5));
+        assert_eq!(key_bit("MEDIA"),    Some(6));
+        assert_eq!(key_bit("RADIO"),    Some(7));
+        assert_eq!(key_bit("SOFT_TR"),  Some(10));
+        assert_eq!(key_bit("SOFT_TL"), Some(9));
+        assert_eq!(key_bit("RETURN"),   Some(11));
+        assert_eq!(key_bit("SETUP"),    Some(14));
+        assert_eq!(key_bit("CAR"),      Some(15));
+        assert_eq!(key_bit("NEXT"),     Some(19));
+        assert_eq!(key_bit("PREV"),     Some(21));
+        assert_eq!(key_bit("SOFT_BR"),  Some(22));
+        assert_eq!(key_bit("SOFT_BL"),  Some(23));
+        assert_eq!(key_bit("CD_EJECT"), Some(31));
+        assert_eq!(key_bit("SELECT"),   Some(44));
+        // Unknown key → None.
+        assert_eq!(key_bit("POWER"),    None);
+        assert_eq!(key_bit(""),         None);
+    }
+
+    // ── Parser::reset ─────────────────────────────────────────────────────
+
+    #[test]
+    fn parser_reset_drops_partial_frame() {
+        let mut p = Parser::default();
+        // Push first two bytes of a 4-byte frame (not yet complete).
+        assert_eq!(p.push(CMD_LAMPS), None);
+        assert_eq!(p.push(0x06), None); // L=6 → 6 bytes total
+        // Reset the parser (line went quiet).
+        p.reset();
+        // The old partial bytes are gone; a fresh ACK is now parsed cleanly.
+        let r = p.push(ACK);
+        assert_eq!(r, Some(FromUnit::Ack));
+    }
+
+    // ── 100 ms inter-byte gap resets the parser ───────────────────────────
+
+    #[test]
+    fn stale_partial_frame_is_dropped_after_gap() {
+        let mut p = online();
+        // Push half a valid frame; hold off for 101 ms.
+        // Simulate a stale partial frame by injecting bytes manually.
+        // We exercise this via Panel::receive gap detection.
+        p.last_rx_ms = 0;
+        // First chunk at t=0 (incomplete: CMD_LAMPS + length only).
+        // Provide two of the six bytes needed; the gap test fires at the next call.
+        p.receive(&[CMD_LAMPS, 0x06], 0);
+        // 101 ms later: parser should have been reset; feeding a valid frame now
+        // should succeed.
+        let resp = p.receive(&frame(CMD_LAMPS, &[0, 0, 0, 0x04]), 101);
+        assert_eq!(resp, [ACK], "parser reset after 100 ms gap; full frame accepted");
+        assert_eq!(p.lamps_on, 0x0004);
     }
 }
