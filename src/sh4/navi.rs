@@ -171,7 +171,7 @@ impl Default for Navi {
     }
 }
 
-/// One of the display unit's eight planes, as programmed.
+/// One of the display unit's eight priority planes or two extra alpha planes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Plane {
     pub mode: u32,
@@ -188,13 +188,28 @@ pub struct Plane {
     pub src_y: u32,
     /// Colour not drawn (PnTC1R for 8-bit planes, PnTC2R otherwise).
     pub transparent: u32,
-    /// PnALPHAR, used in the alpha blending mode.  Bits 10..8 choose
-    /// where the blending ratio comes from: 0 = the low byte, 3 = the
-    /// pixels of the 8-bit plane whose number (from 0) is in the low
-    /// bits.  The firmware also uses 7, with 0 or 1 in the low bits;
-    /// what that selects is not known (the A bit of the pixels would be
-    /// a candidate) and such planes are shown without blending.
+    /// PnALPHAR. Bits 10..8 choose a constant (0), a priority plane
+    /// (3), or one of the extra alpha planes (7).
     pub alpha: u32,
+}
+
+impl Plane {
+    fn blended(&self) -> bool {
+        self.mode >> 12 & 3 == 1
+    }
+
+    /// The 8-bit surface supplying a blending ratio for each pixel.
+    fn alpha_plane(&self) -> Option<u32> {
+        if !self.blended() {
+            return None;
+        }
+        match self.alpha {
+            0x300..=0x3ff => Some((self.alpha & 7) + 1),
+            0x700 => Some(9),
+            0x701 => Some(10),
+            _ => None,
+        }
+    }
 }
 
 impl Navi {
@@ -760,9 +775,14 @@ impl Navi {
 
     // ---- display ---------------------------------------------------------
 
-    /// Plane `n` (1..=8).
+    /// Plane `n` (1..=10). The two extra planes have their own bank
+    /// outside the eight slots addressed by DPPR.
     pub fn plane(&self, n: u32) -> Plane {
-        let b = 0x100 * n;
+        let b = match n {
+            9 => 0xa100,
+            10 => 0xa200,
+            _ => 0x100 * n,
+        };
         Plane {
             mode: self.du32(b),
             stride: self.du32(b + 0x04) & 0xfff,
@@ -784,6 +804,10 @@ impl Navi {
     pub fn plane_order(&self) -> Vec<u32> {
         let dppr = self.du32(DPPR);
         (0..8).rev().filter(|pos| dppr >> (pos * 4 + 3) & 1 != 0).map(|pos| (dppr >> (pos * 4) & 7) + 1).collect()
+    }
+
+    fn alpha_planes(&self, order: &[u32]) -> Vec<u32> {
+        order.iter().filter_map(|&n| self.plane(n).alpha_plane()).collect()
     }
 
     /// Size of the picture.  Horizontally this is the data-enable width
@@ -817,15 +841,13 @@ impl Navi {
         let y_off = self.y_offset();
         let order = self.plane_order();
         // Planes that only supply alpha values are not pictures.
-        let blended = |p: &Plane| p.mode >> 12 & 3 == 1;
-        let alpha_plane = |p: &Plane| (blended(p) && p.alpha >> 8 == 3).then_some((p.alpha & 7) + 1);
-        let alpha_planes: Vec<u32> = order.iter().filter_map(|&n| alpha_plane(&self.plane(n))).collect();
+        let alpha_planes = self.alpha_planes(&order);
         for n in order {
             let p = self.plane(n);
             if p.stride == 0 || alpha_planes.contains(&n) {
                 continue;
             }
-            let ratios = alpha_plane(&p).map(|n| self.plane(n));
+            let ratios = p.alpha_plane().map(|n| self.plane(n));
             // Pixel format: 0 = 8 bits through a palette, 1 = RGB565,
             // 2 = ARGB1555 (the A bit is not interpreted here), 3 =
             // YCbCr 4:2:2.
@@ -839,7 +861,7 @@ impl Navi {
             // with what is behind it.
             let spim = p.mode >> 12 & 7;
             let keyed = spim & 4 == 0;
-            let blend = (blended(&p) && p.alpha >> 8 == 0).then_some(p.alpha & 0xff);
+            let blend = (p.blended() && p.alpha >> 8 == 0).then_some(p.alpha & 0xff);
             for py in 0..p.height {
                 let sy = (p.y + py) as usize;
                 if sy < y_off {
@@ -931,13 +953,15 @@ impl Navi {
             self.du_frames
         );
         let shown = self.plane_order();
-        for n in 1..=8 {
+        let alpha_planes = self.alpha_planes(&shown);
+        for n in 1..=10 {
             let p = self.plane(n);
             if p.mode != 0 || p.stride != 0 || p.addr != 0 {
+                let role = if alpha_planes.contains(&n) { "alpha" } else if shown.contains(&n) { "on " } else { "off" };
                 s += &format!(
-                    "  plane {} {} mode={:08x} stride {} size {}x{} at {},{} surface {:08x}+{},{} key {:08x}\n",
+                    "  plane {} {} mode={:08x} stride {} size {}x{} at {},{} surface {:08x}+{},{} key {:08x} alpha={:03x}\n",
                     n,
-                    if shown.contains(&n) { "on " } else { "off" },
+                    role,
                     p.mode,
                     p.stride,
                     p.width,
@@ -947,7 +971,8 @@ impl Navi {
                     p.addr,
                     p.src_x,
                     p.src_y,
-                    p.transparent
+                    p.transparent,
+                    p.alpha
                 );
             }
         }
@@ -960,6 +985,76 @@ impl Navi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_alpha_planes_blend_two_pictures() {
+        let mut navi = Navi::new();
+        navi.set_du32(DEWR, 2);
+        navi.set_du32(VDSR, PANEL_FIRST_LINE);
+        navi.set_du32(VDER, PANEL_FIRST_LINE + 2);
+        navi.set_du32(DPPR, 0xd9); // plane 2 over plane 6
+        // Two 1555 pictures and two 8-bit masks, with separate pitches
+        // and source origins. Only the pictures have priority slots.
+        for (b, mode, stride, addr) in [
+            (0x200, 0x04001002, 2, 0x10),
+            (0x600, 0x04001002, 2, 0x20),
+            (0xa100, 0x04004000, 4, 0x30),
+            (0xa200, 0x04004000, 3, 0x40),
+        ] {
+            navi.set_du32(b, mode);
+            navi.set_du32(b + 4, stride);
+            navi.set_du32(b + 0x10, 2);
+            navi.set_du32(b + 0x14, 2);
+            navi.set_du32(b + 0x20, addr);
+        }
+        navi.set_du32(0x208, 0x701);
+        navi.set_du32(0x608, 0x700);
+        navi.set_du32(0x248, 0x7c1f);
+        navi.set_du32(0xa130, 2);
+        navi.set_du32(0xa234, 1);
+        let mut ram = [0u8; 0x50];
+        ram[0x10..0x18].copy_from_slice(&[0x7c, 0, 0x7c, 0, 0x7c, 0, 0xfc, 0x1f]); // red, last pixel keyed
+        ram[0x20..0x28].copy_from_slice(&[0, 31, 0, 31, 0, 31, 0, 31]); // blue
+        ram[0x32..0x38].copy_from_slice(&[255, 255, 0, 0, 0, 128]);
+        ram[0x43..0x48].copy_from_slice(&[0, 128, 0, 255, 255]);
+
+        assert_eq!(navi.plane_order(), [6, 2]);
+        let summary = navi.describe();
+        assert!(summary.contains("plane 9 alpha") && summary.contains("plane 10 alpha"));
+        assert_eq!(navi.render(&|a| ram[a as usize]).2, [
+            0, 0, 255, 128, 0, 127,
+            255, 0, 0, 0, 0, 128,
+        ]);
+    }
+
+    #[test]
+    fn priority_plane_and_constant_alpha() {
+        let mut navi = Navi::new();
+        navi.set_du32(DEWR, 1);
+        navi.set_du32(VDSR, PANEL_FIRST_LINE);
+        navi.set_du32(VDER, PANEL_FIRST_LINE + 1);
+        for b in [0x100, 0x700] {
+            navi.set_du32(b + 4, 1);
+            navi.set_du32(b + 0x10, 1);
+            navi.set_du32(b + 0x14, 1);
+        }
+        navi.set_du32(0x100, 0x04001002);
+        navi.set_du32(0x108, 0x306);
+        navi.set_du32(0x700, 0x04004000);
+        navi.set_du32(0x720, 2);
+        navi.set_du32(0x1000 + 128 * 4, 0x0000ff);
+        let read = |a: u32| [0x7c, 0, 128][a as usize];
+        // Plane 7 supplies the mask even with a priority slot. Drawing
+        // it as a picture as well would put blue behind the red.
+        navi.set_du32(DPPR, 0xe8);
+        assert_eq!(navi.render(&read).2, [128, 0, 0]);
+        navi.set_du32(DPPR, 0x8);
+        navi.set_du32(0x108, 64);
+        assert_eq!(navi.render(&read).2, [64, 0, 0]);
+        navi.set_du32(0x100, 0x04000002);
+        navi.set_du32(0x108, 0x700);
+        assert_eq!(navi.render(&read).2, [255, 0, 0], "blending disabled");
+    }
 
     /// The watchdog strobe as the loader and as the OS toggle it.
     #[test]

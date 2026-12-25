@@ -19,7 +19,8 @@
 //! | +0x58  | SSTRR, +0x5c DSTRR: widths of the two surfaces in pixels    |
 //! | +0x64  | address of the source's alpha values, one byte per pixel    |
 //! | +0x68  | width of that map in pixels                                 |
-//! | +0x80  | STCR: source colour treated as transparent                  |
+//! | +0x80  | STCR: source key, bits 23..16 for masks, 15..0 for colour   |
+//! | +0x84  | DTCR: destination colour for a keyed copy                   |
 //! | +0x88  | ALPHR: alpha value                                          |
 //! | +0xc0  | RCLR: rendering control                                     |
 //! | +0xcc  | LCOR: offset added to coordinates (x << 16 | y)             |
@@ -60,8 +61,8 @@
 //! |             | height - 1, destination (x << 16 | y): fill           |
 //! | 0xa2......  | BITBLTA: raster operation, point of the source        |
 //! |             | surface (x << 16 | y), width - 1, height - 1,         |
-//! |             | destination: copy.  With mode bit 0x0400 blended by   |
-//! |             | the source's alpha map (+0x64)                         |
+//! |             | destination: copy.  With mode bit 0x0400 and RCLR bit  |
+//! |             | 24 the OS primes transparent pixels before 0xaa        |
 //! | 0xa8......  | colour, address of a coverage map (one byte per      |
 //! |             | pixel), width - 1, height - 1, destination: blend the  |
 //! |             | colour in by the map's values (antialiased text)       |
@@ -70,8 +71,8 @@
 //! |             | source's alpha map (+0x64), width - 1, height - 1,     |
 //! |             | position: lay the map over those alpha values.  The    |
 //! |             | drawing itself follows, possibly in a later list       |
-//! | 0xaa......  | two zero words, width - 1, height - 1, position: ends |
-//! |             | what 0xab began                                        |
+//! | 0xaa002102  | two zero words, width - 1, height - 1, position: copy |
+//! |             | the picture through its alpha map (+0x64/+0x68)        |
 //!
 //! Filled shapes of the map (areas, and the round joints of roads) are
 //! drawn in two steps, as on Hitachi's older Q2 chips: the shape goes
@@ -88,12 +89,13 @@
 //! colours then is a guess: here the new colour counts by its coverage
 //! and what was there by the rest of the combined alpha, so that
 //! nothing of an invisible pixel's colour shows.  The model remembers
-//! the alpha surface 0xab named until 0xaa, also from one list to the
-//! next.
+//! the alpha surface 0xab named for that destination until 0xaa, also
+//! from one list to the next.  On an opaque target such as the map,
+//! 0xaa draws icons without any preceding 0xab.
 //!
-//! Only what the firmware has been seen to use is implemented, for 16
-//! bits per pixel; anything else ends the list and is counted in
-//! [`Q2::unknown`].
+//! The model handles the commands seen in the firmware for 16-bit
+//! pictures and 8-bit alpha surfaces. Unknown commands end the list
+//! and are counted in [`Q2::unknown`].
 
 use std::collections::BTreeMap;
 
@@ -109,6 +111,7 @@ const SASAR: usize = 0x64;
 const SASTRR: usize = 0x68;
 const DSTRR: usize = 0x5c;
 const STCR: usize = 0x80;
+const DTCR: usize = 0x84;
 const RCLR: usize = 0xc0;
 const LCOR: usize = 0xcc;
 const SCLMAR: usize = 0xd0;
@@ -122,8 +125,8 @@ const MODE_CLIP: u32 = 0x2000;
 const MODE_TRANSPARENT: u32 = 0x0800;
 const MODE_WORK: u32 = 0x0200;
 const MODE_INDIRECT: u32 = 0x0400;
-/// On a copy: the source has an alpha map.
-const MODE_SOURCE_ALPHA: u32 = 0x0400;
+const MODE_COPY_ALPHA: u32 = 0x0400;
+const RCLR_DEST_KEY: u32 = 1 << 24;
 
 /// Size of the work buffer in pixels, each way.
 const WORK: i32 = 1024;
@@ -141,11 +144,16 @@ pub struct Q2 {
     pub trace: bool,
     /// The work buffer: one entry per pixel, `WORK` pixels each way.
     work: Vec<bool>,
-    /// Alpha surface (address, width) named by command 0xab.  It stays
-    /// in force across lists: the firmware sometimes sends the 0xab
-    /// commands of several pieces of text in one list and their blends
-    /// in the next.
-    alpha: Option<(u32, i32)>,
+    /// The firmware sometimes sends the 0xab commands for several
+    /// pieces of text in one list and their blends in the next.
+    alpha: Option<AlphaSurface>,
+}
+
+#[derive(Clone, Copy)]
+struct AlphaSurface {
+    target: u32,
+    addr: u32,
+    stride: i32,
 }
 
 impl Default for Q2 {
@@ -255,6 +263,26 @@ impl Mem<'_> {
             _ => self.w16(a, v),
         }
     }
+
+    /// Blend a picture or glyph with nonzero coverage. Where the
+    /// destination has an alpha map, 0xab has already added this
+    /// coverage to it. Only the remainder belongs to the old pixel.
+    fn blend(&self, colour: u16, old: u16, size: u32, cover: u32, alpha: Option<AlphaSurface>, (x, y): (i32, i32)) -> u16 {
+        let total = match alpha {
+            Some(a) => (self.pixel(a.addr, y * a.stride + x, 1) as u32).max(cover),
+            None => 255,
+        };
+        let keep = total - cover;
+        if size == 1 {
+            return ((colour as u32 * cover + old as u32 * keep) / total) as u16;
+        }
+        // RGB 555, rounded to the nearest value in each channel.
+        (0..3).fold(0, |v, i| {
+            let shift = 5 * i;
+            let (c, o) = (colour as u32 >> shift & 31, old as u32 >> shift & 31);
+            v | ((c * cover + o * keep + total / 2) / total) << shift
+        }) as u16
+    }
 }
 
 fn xy(v: u32) -> (i32, i32) {
@@ -266,10 +294,17 @@ impl Q2 {
         self.regs[off >> 2]
     }
 
-    /// Bytes per pixel of the surfaces: the firmware sets RCLR to zero
-    /// for its 8-bit surfaces and to 0x0036_0000 for the 16-bit ones.
+    /// The navigation letter wheel sets bit 0 of RCLR for both the
+    /// 8-bit mask (0 or 1) and the 16-bit picture (e.g. 0x0036_0001).
     fn pixel_size(&self) -> u32 {
-        if self.reg(RCLR) == 0 { 1 } else { 2 }
+        if self.reg(RCLR) & !1 == 0 { 1 } else { 2 }
+    }
+
+    /// The OS writes 0x0055_7c1f to skip 0x55 in the frame's mask,
+    /// then 0x0000_7c1f to skip 0x7c1f in the matching picture.
+    fn source_key(&self, mode: u32, size: u32) -> Option<u16> {
+        let key = self.reg(STCR);
+        (mode & MODE_TRANSPARENT != 0).then_some(if size == 1 { (key >> 16 & 0xff) as u16 } else { key as u16 })
     }
 
     /// Interrupt request line.
@@ -502,7 +537,7 @@ impl Q2 {
                     }
                     pc += if indirect { 16 } else { 4 * (3 + count) };
                 }
-                0xa0 | 0xa2 => {
+                command @ (0xa0 | 0xa2 | 0xaa) => {
                     let (w, h) = (arg(3) as i32 + 1, arg(4) as i32 + 1);
                     let (ox, oy) = xy(self.reg(LCOR));
                     let (dx, dy) = xy(arg(5));
@@ -516,12 +551,18 @@ impl Q2 {
                     let src = self.reg(SSAR);
                     let (sx, sy) = xy(arg(2));
                     let sstride = self.reg(SSTRR) as i32;
-                    let key = (op & MODE_TRANSPARENT != 0).then_some(self.reg(STCR) as u16 & if size == 1 { 0xff } else { 0xffff });
-                    // A copy can come with a map of alpha values for
-                    // the source, one byte per pixel.
-                    let source_alpha = (op >> 24 == 0xa2 && op & MODE_SOURCE_ALPHA != 0 && size == 2).then(|| (self.reg(SASAR), self.reg(SASTRR) as i32));
+                    let key = self.source_key(op, size);
+                    // Before 0xaa the OS sometimes sends a 0xa2002d00
+                    // with RCLR 0x01350000 and both keys set to 0x7c1f.
+                    // Seed only the transparent pixels. Blending here
+                    // too would apply the same coverage twice.
+                    let alpha_copy = command == 0xa2 && op & MODE_COPY_ALPHA != 0;
+                    let dst_key = (alpha_copy && self.reg(RCLR) & RCLR_DEST_KEY != 0).then_some(self.reg(DTCR) as u16);
+                    let blend = command == 0xaa || (alpha_copy && dst_key.is_none());
+                    let source_alpha = (blend && size == 2).then(|| (self.reg(SASAR), self.reg(SASTRR) as i32));
+                    let ratios = alpha.filter(|a| a.target == dst);
                     if self.trace {
-                        eprintln!("[q2] {:02x} {} {}x{} at {},{} mode {:06x} rop {:02x} operand {:08x} to {:08x}/{} RCLR {:08x} from {:08x}/{}", op >> 24, if op >> 24 == 0xa0 { "fill" } else { "copy" }, w, h, dx, dy, op & 0xff_ffff, arg(1), arg(2), dst, dstride, self.reg(RCLR), src, sstride);
+                        eprintln!("[q2] {:02x} {} {}x{} at {},{} mode {:06x} rop {:02x} operand {:08x} to {:08x}/{} RCLR {:08x} from {:08x}/{}", command, if command == 0xa0 { "fill" } else { "copy" }, w, h, dx, dy, op & 0xff_ffff, arg(1), arg(2), dst, dstride, self.reg(RCLR), src, sstride);
                     }
                     for y in 0..h.min(4096) {
                         let ty = dy + y;
@@ -533,37 +574,30 @@ impl Q2 {
                             if tx < x0 || tx > x1 {
                                 continue;
                             }
-                            let pixel = if op >> 24 == 0xa0 {
+                            let offset = ty * dstride + tx;
+                            let pixel = if command == 0xa0 {
                                 fill
                             } else {
                                 let p = mem.pixel(src, (sy + y) * sstride + sx + x, size);
-                                if key == Some(p) {
+                                if key == Some(p) || dst_key.is_some_and(|k| mem.pixel(dst, offset, size) != k) {
                                     continue;
                                 }
                                 if let Some((map, stride)) = source_alpha {
-                                    // Blended over what is there, as text is.
                                     let cover = mem.pixel(map, (sy + y) * stride + sx + x, 1) as u32;
                                     if cover == 0 {
                                         continue;
                                     }
-                                    let total = match alpha {
-                                        Some((surface, stride)) => (mem.pixel(surface, ty * stride + tx, 1) as u32).max(cover),
-                                        None => 255,
-                                    };
-                                    let keep = total - cover;
-                                    let old = mem.pixel(dst, ty * dstride + tx, size) as u32;
-                                    let mixed = (0..3).fold(0, |v, i| {
-                                        let shift = 5 * i;
-                                        let (c, o) = (p as u32 >> shift & 31, old >> shift & 31);
-                                        v | ((c * cover + o * keep + total / 2) / total) << shift
-                                    });
-                                    mem.set_pixel(dst, ty * dstride + tx, size, mixed as u16);
-                                    continue;
+                                    let old = mem.pixel(dst, offset, size);
+                                    mem.blend(p, old, size, cover, ratios, (tx, ty))
+                                } else {
+                                    p
                                 }
-                                p
                             };
-                            mem.set_pixel(dst, ty * dstride + tx, size, pixel);
+                            mem.set_pixel(dst, offset, size, pixel);
                         }
+                    }
+                    if command == 0xaa {
+                        alpha = None;
                     }
                     pc += 24;
                 }
@@ -584,7 +618,7 @@ impl Q2 {
                     let size = self.pixel_size();
                     let src = self.reg(SSAR);
                     let sstride = self.reg(SSTRR) as i32;
-                    let key = (op & MODE_TRANSPARENT != 0).then_some(self.reg(STCR) as u16 & if size == 1 { 0xff } else { 0xffff });
+                    let key = self.source_key(op, size);
                     if self.trace {
                         eprintln!("[q2] stretch {}x{} from {},{} to {}x{} at {},{} mode {:06x} to {:08x}/{} RCLR {:08x} from {:08x}/{}", sw, sh, sx, sy, w, h, left, top, op & 0xff_ffff, dst, dstride, self.reg(RCLR), src, sstride);
                     }
@@ -642,13 +676,8 @@ impl Q2 {
                             }
                         }
                     }
-                    alpha = Some((surface, stride));
+                    alpha = Some(AlphaSurface { target: self.reg(RSAR), addr: surface, stride });
                     pc += 28;
-                }
-                // Ends what 0xab began (same rectangle).
-                0xaa => {
-                    alpha = None;
-                    pc += 24;
                 }
                 0xa8 => {
                     // Blend a colour through a coverage map (text, and the
@@ -667,6 +696,7 @@ impl Q2 {
                     let dst = self.reg(RSAR);
                     let dstride = self.reg(DSTRR) as i32;
                     let size = self.pixel_size();
+                    let ratios = alpha.filter(|a| a.target == dst);
                     if self.trace {
                         eprintln!("[q2] blend {}x{} at {},{} mode {:06x} colour {:04x} map {:08x} to {:08x} RCLR {:08x}", w, h, dx, dy, op & 0xff_ffff, colour, map, dst, self.reg(RCLR));
                     }
@@ -684,25 +714,10 @@ impl Q2 {
                             if cover == 0 {
                                 continue;
                             }
-                            // Where the surface has alpha values, 0xab has
-                            // already laid this coverage over them: what
-                            // was there before counts by the rest.
-                            let total = match alpha {
-                                Some((surface, stride)) => (mem.pixel(surface, ty * stride + tx, 1) as u32).max(cover),
-                                None => 255,
-                            };
-                            let keep = total - cover;
-                            let old = mem.pixel(dst, ty * dstride + tx, size) as u32;
-                            let pixel = if size == 1 {
-                                (colour as u32 * cover + old * keep) / total
-                            } else {
-                                (0..3).fold(0, |v, i| {
-                                    let shift = 5 * i;
-                                    let (c, o) = (colour as u32 >> shift & 31, old >> shift & 31);
-                                    v | ((c * cover + o * keep + total / 2) / total) << shift
-                                })
-                            };
-                            mem.set_pixel(dst, ty * dstride + tx, size, pixel as u16);
+                            let offset = ty * dstride + tx;
+                            let old = mem.pixel(dst, offset, size);
+                            let pixel = mem.blend(colour, old, size, cover, ratios, (tx, ty));
+                            mem.set_pixel(dst, offset, size, pixel);
                         }
                     }
                     pc += 24;
@@ -826,6 +841,9 @@ mod tests {
                 0xab00_2100, alpha, 16, 0, 15, 0, 0,
                 0xa800_2000, 0x7c00, map, 15, 0, 0,
                 0xa800_2000, 0x7c00, map, 15, 0, 0x0003_0000, // again at x = 3
+                // Switch to an opaque screen without an intervening 0xaa.
+                0x1800_0000, 0x0000_0050, dst + 0x100,
+                0xa800_2000, 0x7c00, map, 15, 0, 0,
                 0,
             ],
         );
@@ -840,6 +858,7 @@ mod tests {
         assert_eq!(pixel(&ram, dst, 16, 2, 0), 0x7c00, "full coverage");
         assert_eq!(pixel(&ram, dst, 16, 4, 0), 0x400f, "half coverage over opaque blue");
         assert_eq!(ram[(alpha - BASE) as usize + 4], 255);
+        assert_eq!(pixel(&ram, dst + 0x100, 16, 1, 0), 0x4000, "the previous picture's alpha does not apply");
     }
 
     /// What the map is drawn with: lines of a width, and areas that go
@@ -934,17 +953,73 @@ mod tests {
         assert_eq!([ram[a + 1], ram[a + 8], ram[a + 9], ram[a + 10]], [255, 255, 128, 255]);
     }
 
+    /// The menu's side highlights use 0xab and 0xaa without a BITBLTA.
+    /// The frame behind them has a keyed BITBLTA in between. Map icons
+    /// on an opaque surface use 0xaa alone.
     #[test]
-    fn eight_bit_surfaces() {
-        let mut ram = vec![0u8; 0x10000];
-        let (list, dst) = (BASE + 0x100, BASE + 0x2000);
-        put(&mut ram, list, &[0x1800_0000, 0x0000_0050, dst, 0x1800_0000, 0x0000_005c, 4, 0x1800_0000, 0x0000_00d0, 0x0003_0003, 0xa000_0000, 0xcc, 0xffff, 3, 3, 0, 0]);
+    fn alpha_copy_blends_once() {
+        let mut ram = vec![0u8; 0x4000];
+        let (list, src, map, dst, alpha) = (BASE + 0x100, BASE + 0x1000, BASE + 0x1800, BASE + 0x2000, BASE + 0x3000);
+        put(&mut ram, src, &[0x7c00_7c00, 0x7c00_7c00]); // red
+        put(&mut ram, map, &[0x0080_ff80]); // clear, half, full, half
+        put(&mut ram, dst, &[0x001f_001f, 0x001f_001f, 0x001f_001f, 0x001f_7c1f, 0x001f_001f, 0x001f_7c1f]);
+        // x=7 is transparent by alpha, x=11 only by the colour key.
+        put(&mut ram, alpha, &[0, 0xffff_ff00, 0xffff_ffff]);
+        put(&mut ram, list, &[
+            0x1800_0000, 0x0001_004c, src, dst,
+            0x1800_0000, 0x0001_0058, 4, 16,
+            0x1800_0000, 0x0001_0064, map, 4,
+            0x1800_0000, 0x0001_0080, 0x7c1f, 0x7c1f,
+            0x1800_0000, 0x0002_00d0, 0x000f_000f, 0, 0x000f_000f,
+            0x1800_0000, 0x0000_00c0, 0x0036_0000,
+            0xaa00_2102, 0, 0, 3, 0, 0,
+            0xab00_2100, alpha, 16, 0, 3, 0, 0x0004_0000,
+            0xaa00_2102, 0, 0, 3, 0, 0x0004_0000,
+            0xab00_2100, alpha, 16, 0, 3, 0, 0x0008_0000,
+            0x1800_0000, 0x0000_00c0, 0x0135_0000,
+            0xa200_2d00, 0xcc, 0, 3, 0, 0x0008_0000,
+            0x1800_0000, 0x0000_00c0, 0x0035_0000,
+            0xaa00_2102, 0, 0, 3, 0, 0x0008_0000,
+            0,
+        ]);
         let mut q = Q2::default();
         q.write(0x48, list);
         q.write(0x00, 1);
         q.run(&mut ram, BASE);
+        assert!(q.unknown.is_empty());
+        for x in [0, 4, 8] {
+            let colours = [0, 1, 2, 3].map(|i| pixel(&ram, dst, 16, x + i, 0));
+            let last = if x == 0 { 0x400f } else { 0x7c00 };
+            assert_eq!(colours, [0x001f, 0x400f, 0x7c00, last], "at x={x}");
+        }
+    }
+
+    #[test]
+    fn eight_bit_surfaces() {
+        let mut ram = vec![0u8; 0x10000];
+        let (list, src, dst) = (BASE + 0x100, BASE + 0x1000, BASE + 0x2000);
+        put(&mut ram, src, &[0x551f_0080]);
+        put(&mut ram, list, &[
+            0x1800_0000, 0x0001_004c, src, dst,
+            0x1800_0000, 0x0001_0058, 4, 4,
+            0x1800_0000, 0x0000_0080, 0x0055_7c1f,
+            0x1800_0000, 0x0002_00d0, 0x0003_0003, 0, 0x0003_0003,
+            0xa000_2000, 0xcc, 0xffff, 3, 3, 0,
+            0xa200_2900, 0xcc, 0, 3, 0, 1, // keyed copy into the second row
+            0,
+        ]);
+        let mut q = Q2::default();
         let o = (dst - BASE) as usize;
-        assert!(ram[o..o + 16].iter().all(|&b| b == 0xff));
-        assert!(ram[o + 16..o + 64].iter().all(|&b| b == 0), "one byte per pixel: nothing beyond the 4x4 surface");
+        for rclr in [0, 1] {
+            ram[o..o + 64].fill(0);
+            q.write(0xc0, rclr);
+            q.write(0x48, list);
+            q.write(0x00, 1);
+            q.run(&mut ram, BASE);
+            assert!(ram[o + 16..o + 64].iter().all(|&b| b == 0), "RCLR {rclr}: wrote beyond the 4x4 alpha surface");
+            assert_eq!(&ram[o..o + 4], &[0xff; 4]);
+            assert_eq!(&ram[o + 4..o + 8], &[0xff, 0x1f, 0, 0x80], "0x55 is the mask's transparent value");
+            assert_eq!(&ram[o + 8..o + 16], &[0xff; 8]);
+        }
     }
 }
