@@ -151,13 +151,17 @@ with nobody at the bench. The first evening of it found:
 
 ## Graphics
 
-The 192 draws through a separate Coral chip. The 193 instead has a 2D engine that
-runs display lists from RAM, plus a display unit that blends several planes into the
-picture on the panel. The commands are not the Coral's. The emulator implements
-what the firmware uses: fills, lines, blits, blended text and the filled polygons of the map.
-That was enough for every screen, including the navigation map.
+The 193's 2D engine runs drawing commands from RAM. It draws the map with lines
+and filled polygons, then blends in the position arrow and other icons. The same
+command draws the coloured strips on the curved sides of the menus.
 
-![The 193's navigation map in the emulator](/shots/nav-193.png "The 193 drawing a map from a navigation disc in the emulator, with a GPS position given on the command line.")
+The display unit combines the pictures. Eight planes have a place in the display
+order. The firmware can use some of these and two additional planes as masks.
+Each byte of a mask controls how much of the picture behind shows through at
+one pixel. This lets the selection marker move over the frame without covering
+it with a solid rectangle.
+
+![The 193's navigation map in the emulator](/shots/nav-193.png "The 193 drawing a map from a navigation DVD. The position arrow, route numbers and points of interest are blended over the roads.")
 
 ## Cards, sound and navigation
 

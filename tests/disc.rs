@@ -447,7 +447,23 @@ fn os_draws_193() {
         m.run(200 * ms);
         assert!(m.panel_key("SETUP", false));
         assert_eq!(m.run(4_000 * ms), Stop::Budget, "{}: {:?}", v.name, m.cpu.fault);
-        assert_ne!(before, m.render().2, "{}: the screen did not change for SETUP", v.name);
+        let (w, h, setup) = m.render();
+        assert_ne!(before, setup, "{}: the screen did not change for SETUP", v.name);
+        // The lower two soft keys light up curved strips on the grey
+        // frame (issue #33). Check both parts, away from the labels.
+        assert_eq!((w, h), (800, 480));
+        for x in [0, w - 90] {
+            let (mut lit, mut coloured) = (0, 0);
+            for y in 260..380 {
+                let start = (y * w + x) * 3;
+                for p in setup[start..start + 90 * 3].chunks(3) {
+                    if p.iter().all(|&c| c > 16) { lit += 1; }
+                    if p[0].abs_diff(p[2]) > 16 { coloured += 1; }
+                }
+            }
+            assert!(lit > 5_000, "{}: missing menu frame at x={x} ({lit} lit pixels)", v.name);
+            assert!(coloured > 500, "{}: missing highlight at x={x} ({coloured} coloured pixels)", v.name);
+        }
         let navi = m.cpu.io.navi.as_ref().unwrap();
         assert!(navi.ge.unknown.is_empty(), "{}: display list commands not understood: {:x?}", v.name, navi.ge.unknown);
     }
@@ -923,11 +939,19 @@ fn navigation_shows_the_map() {
     assert!(navi.ge.unknown.is_empty(), "display list commands not understood: {:x?}", navi.ge.unknown);
     // A map is a screen full of light ground with roads in several
     // colours; the menus are light text on black.
-    let (_, _, picture) = m.render();
+    let (w, h, picture) = m.render();
+    assert_eq!((w, h), (800, 480));
     let light = picture.chunks(3).filter(|p| p.iter().all(|&c| c > 0xc0)).count();
     assert!(light > 150_000, "only {} light pixels: this is not the map", light);
     let colours: std::collections::BTreeSet<&[u8]> = picture.chunks(3).collect();
     assert!(colours.len() > 50, "only {} colours on the screen", colours.len());
+    if name == "V575" {
+        // The blue position arrow is drawn over the map by 0xaa alone.
+        // Roads and even icon shadows still appear without this command.
+        let marker = picture.chunks(w * 3).skip(320).take(45).flat_map(|row| row[380 * 3..420 * 3].chunks(3));
+        let blue = marker.filter(|p| p[0] < 60 && p[1] < 155 && p[2] > 190).count();
+        assert!(blue > 250, "missing position arrow ({blue} blue pixels)");
+    }
     if gps.is_some() {
         assert!(m.gps_fixes > 10, "the application was given a GPS fix {} times", m.gps_fixes);
     }

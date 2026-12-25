@@ -198,7 +198,10 @@ driver.
   starts it at 197/32 and draws from the surface's corner.  So the panel
   begins at a fixed place in the frame, 18 columns before the start of
   data enable (215) and at line 32, and that is what the emulator shows.
-* Eight planes at +0x100 * n: mode at +0x00 (bits 1:0 = 8 bpp with
+* Planes 1–8 have register blocks at `+0x100 * n`. Planes 9 and 10
+  have separate blocks at `+0xa100` and `+0xa200` (absolute addresses
+  `0xfff8a100` and `0xfff8a200`). They supply 8-bit alpha values.
+  The shared layout has mode at +0x00 (bits 1:0 = 8 bpp with
   palette, RGB 565 or ARGB 1555; bits 9:8 = which of four palettes;
   3 in the low two bits = YCbCr 4:2:2, two pixels in a 32-bit word, Cb
   Y0 Cr Y1: rnse-sdbridge's viewer draws so on plane 2 of a 193 in a
@@ -209,23 +212,21 @@ driver.
   address +0x20 (repeated at +0x24 and +0x28), start position in the
   surface +0x30/+0x34, transparent colour +0x44 (8 bpp) and +0x48 (16
   bpp), memory length +0x50.  Surfaces are ordinary RAM.
-* Alpha: bits 10:8 of the alpha register say where the blending ratio
-  comes from.  0: the low byte.  3: per pixel from another plane, whose
-  number (from 0) is in the low bits: an 8 bpp plane that is enabled
-  like the others but is not a picture.  The OS's frame and note
-  overlays work this way, each with its alpha plane's surface directly
-  behind its own in memory.  7 (with 0 or 1 in the low bits) is used
-  for the main picture and its pop-up lists while menus are shown; what
-  it selects is not known, and the emulator shows such planes without
-  blending.  The A bit of ARGB 1555 pixels is not interpreted.  Nor
+* Bits 10:8 of PnALPHAR select the blending ratio. With 0 the low
+  byte applies to every pixel. With 3 the low three bits select one
+  of planes 1–8, numbered from zero. Values `0x700` and `0x701`
+  select planes 9 and 10 respectively. Each mask supplies one byte
+  per pixel using its own surface address, stride and source origin.
+  Zero lets the picture behind show through and 255 is opaque.
+  The A bit of ARGB 1555 pixels is not interpreted.  Nor
   does it count for the transparent colour: on a bench 193 (2026-11-29)
   a plane in front with transparent colour 0x8000 let the planes behind
   it through wherever its pixels were black (0x0000), and with bit 14
   of its mode set (no transparent colour) it did not.
-* Plane priority register (+0x18): eight nibbles, each naming a plane
-  and enabling it with bit 3; the lowest nibble is the front.  (The OS
-  puts its blended overlays in the low nibbles and the alpha planes in
-  the highest.)
+* The priority register DPPR (+0x18) has eight nibbles. Each names a
+  plane from 1–8 and enables it with bit 3. The lowest nibble is the
+  front. A plane used as a mask supplies no separate picture. Planes
+  9 and 10 take no priority slots.
 * Four palettes of 256 entries at +0x1000 * n, 0x00RRGGBB.  On the
   bench 193 an entry keeps six bits of each colour (0x00ffffff reads
   back as 0x00fcfcfc), and entries nothing has written hold random
@@ -236,10 +237,34 @@ driver.
   through +0x0c, enabled as interrupts through +0x10.
 
 The loader draws 8 bpp into a surface at 0x08110000 (the same frame
-buffer offset as on the 192) shown on plane 6 with palette 2.  The OS
-uses plane 6 (16 bpp, transparent colour 0x7c1f) for its main picture
-and planes 1 and 3 as blended overlays (the note in the picture above
-is one), with planes 8 and 7 as their alpha.
+buffer offset as on the 192) shown on plane 6 with palette 2. On the
+radio set-up screen the OS uses plane 6 (16 bpp, transparent colour
+0x7c1f) for its main picture, planes 1 and 3 for overlays and planes
+8 and 7 for their alpha. Plane 2 uses plane 9 for the selection marker.
+
+The assignments change between screens. On V57510AA's navigation
+**Map contents** screen, DPPR is `0xfed43a98`. Plane 1 uses `0x701`
+for the frame and plane 2 uses `0x700` for the selection marker.
+Planes 3 and 6 use `0x306` and `0x307`. The extra masks start at
+`0x0a3bd980` and `0x09ad98c0` for the frame and marker respectively,
+each immediately after its 800 × 480 × 2 byte colour surface. The
+marker and its mask scroll together within those surfaces. The
+emulator's display summary labels the active masks `alpha`.
+
+![Map contents on V575 with both extra alpha planes active](map-contents-193.png)
+
+To reproduce this view with V57510AA and a North American map DVD,
+use the same image paths as the navigation test. The list of points
+of interest depends on the DVD.
+
+```sh
+target/release/rnse boot "$RNSE_DISC" --variant V575 --ignition \
+    --nav-disc "$RNSE_NAV_DISC" --gps 41.8781,-87.6298 \
+    --key NAV@45000 --key SOFT_BR@53200 --key SETUP@74000 \
+    --knob 1:4@81000 --key SELECT@84500 --knob 1:5@91000 \
+    --knob 1:10@98000 --knob 1:10@105000 --knob 1:10@112000 \
+    --knob 1:2@119000 --cycles 50000000000 --screenshot map-contents.png
+```
 
 ### On the bench 193
 
@@ -304,20 +329,35 @@ draws the map into a surface of 928 x 608 pixels and copies the middle
 800 x 480 to the screen's plane, so that the map can be moved a little
 without drawing it again.
 
-Pictures that are laid over others (the panel at the right of the map,
-the mark left of a list) come with an alpha map, named by the registers
-at +0x64/+0x68.  The software first has command 0xab combine that map
-with the alpha values of the plane drawn to and then copies with mode
-bit 0x400, which blends; text goes the same way with its coverage map
-as the alpha map.  The 0xab commands of several pieces can be in one
-list and the drawing in the next.
+Command `0xaa002102` copies a 16-bit picture through an 8-bit alpha
+map at +0x64 with stride at +0x68. The OS repeats the destination
+address (RSAR) in a register write to +0x140. It uses this command
+alone for icons on the opaque map, including the car's position.
+For a surface with its own alpha, command `0xab` first combines the
+new coverage with that surface's alpha values. The OS can send the
+coverage for several pieces of text in one list and draw them in the
+next. The emulator uses those values only for the matching destination.
+
+The curved sides of the menus in [issue #33](https://github.com/jroark/rnse/issues/33)
+are 119 × 480 pictures at columns 0 and 681. For the grey frame the
+OS inserts a `0xa2002d00` copy between `0xab` and `0xaa`, with RCLR
+`0x01350000` and both colour keys (+0x80 and +0x84) set to `0x7c1f`.
+The emulator treats this as filling transparent destination pixels
+before blending once. The coloured soft-key highlights use `0xab`
+and `0xaa` directly, as do the icons in the Map contents list.
+The exact hardware rounding and key controls are inferred.
+
+The City entry screen also draws the sides using paired `0xa2002900`
+copies. The first copies the 8-bit mask with STCR `0x00557c1f`,
+skipping `0x55` in the source. The second copies the 16-bit picture
+with STCR `0x00007c1f`, skipping `0x7c1f`. These keys leave the text
+field visible through the curved edge. The letter wheel sets bit 0
+of RCLR for both copies. The mask still uses one byte per pixel
+with RCLR `0x00000001`, as it does with RCLR zero.
 
 The OS starts a list, waits for the interrupt its end raises (status bit
 2, INTEVT 0x780) for up to two seconds and logs `Q2 TIME OUT` if it
 does not come.
-
-Two commands (0xab, 0xaa) bracket drawing into a surface that has alpha
-values; what the engine does with them is partly a guess, see the source.
 
 ## ATAPI interface
 
@@ -909,12 +949,11 @@ into.
 
 With a map disc accepted, NAV shows the destination menu with the
 disc's regions, the entry screens with their letter wheel come up, and
-the map is drawn at every scale, with street names, the scroll mode
-with its cross hairs and coordinates, and the panel at the right.
-Without a GPS fix the position is wherever the unit thinks it was last,
-the place the software starts with; with one (`--gps`, below) the map is
-where the fix says.  There is no gyroscope and no speed signal, so the
-position does not move by itself.
+the map is drawn at every scale. The map includes street names, road
+number shields, points of interest, the position arrow and the panel
+at the right. Scroll mode shows cross hairs and coordinates.
+The map starts at the last known position or at the fix supplied by
+`--gps`. Use `--drive` to see the map follow the car.
 
 ### GPS
 
@@ -1360,13 +1399,6 @@ software running in the emulator.  The kit is rnse-sdk.
 * Antialiasing of the map's lines (drawing mode bit 2), the A bit of
   ARGB pixels, and any drawing command the screens seen so far did not
   use.
-* Where a text field lies over the frame at the screen's edge (the
-  entry screens of the navigation), every other line of the frame shows
-  through.
-* The pictures on the map (road number shields, symbols for points of
-  interest): only their shadows appear, blended through an alpha map;
-  no command that would draw the picture itself is in the lists, so the
-  software probably fails to load it.
 * The last blocks of the voice data are asked for beyond the end of
   the disc's table of compressed blocks (`exp_read ERR`) on the 2010
   disc.
