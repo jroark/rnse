@@ -381,13 +381,17 @@ pub extern "C" fn rnse_log() -> i32 {
 pub extern "C" fn rnse_status() -> i32 {
     let s = state();
     let display = s.machine.as_ref().map_or(1023, |m| m.display_pos());
+    let lamps = s.machine.as_ref().map_or(0, |m| m.panel.active_lamps());
+    let flash = s.machine.as_ref().map_or(0, |m| m.panel.lamps_flash);
     let json = format!(
-        "{{\"what\":{},\"seconds\":{:.2},\"ignition\":{},\"disc\":{},\"display\":{},\"stopped\":{},\"note\":{}}}",
+        "{{\"what\":{},\"seconds\":{:.2},\"ignition\":{},\"disc\":{},\"display\":{},\"lamps\":{},\"flash\":{},\"stopped\":{},\"note\":{}}}",
         json_str(&s.what),
         rnse_ms() / 1000.0,
         s.ignition,
         s.disc_in,
         display,
+        lamps,
+        flash,
         s.stopped.as_deref().map(json_str).unwrap_or_else(|| "null".into()),
         json_str(&s.note)
     );
